@@ -27,6 +27,7 @@ import 'package:PiliPlus/pages/setting/models/play_settings.dart'
 import 'package:PiliPlus/pages/setting/widgets/popup_item.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/view.dart';
 import 'package:PiliPlus/pages/video/introduction/local/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
@@ -405,6 +406,22 @@ class HeaderControlState extends State<HeaderControl>
                     ),
                     title: const Text('离线缓存', style: titleStyle),
                   ),
+                // 多源弹幕：本地文件与直播不显示入口（也没有多源控制器）。
+                DanmakuMergeMenuEntry(
+                  isFileSource: isFileSource,
+                  controller: videoDetailCtr.danmakuMergeController,
+                  titleStyle: titleStyle,
+                  onOpen: () {
+                    final controller = videoDetailCtr.danmakuMergeController;
+                    if (controller == null) return;
+                    Get.back();
+                    showDanmakuMergePanel(
+                      this.context,
+                      controller: controller,
+                      theme: theme,
+                    );
+                  },
+                ),
                 if (widget.videoDetailCtr.cover.value.isNotEmpty)
                   ListTile(
                     dense: true,

@@ -1,0 +1,1942 @@
+# Verification — add-multi-source-danmaku
+
+> 本文件记录任务 0.1～0.4（实施前技术验证与验收基线）的实际证据。
+> 规则：只有同时具备代码差异与测试/验证记录的任务才可勾选；失败与未验证项保留，不删除历史。
+> **第三轮复核（2026-12-02）见 §12。§0～§11 保留第二轮内容；第三轮更正在相关段落以“2026-12-02”标注，完整证据见 §12。**
+> **第四轮定向移除补探针（2026-12-02）见 §14；探针全部通过。**
+> **任务 1.1～2.5 实现与测试（2026-12-02）见 §16；生产代码已开始。**
+> **任务 3.1～3.6 播放侧实现与测试（2026-12-02）见 §19。**
+
+- 仓库：`D:\work\PiliPlus`，分支 `main`，HEAD `217fb54f51f6764176319bbdedab2a7522d75401`（Release 2.2.1，2026-11-14）
+- 本轮范围：仅 0.1～0.4。**生产代码零改动**，未新增依赖，未修改生成的 protobuf。
+- 第二轮记录时间：2026-12-01 22:20～23:05（GMT+8），为第二轮 0.1～0.4 复核（第一轮结论见 §0）。
+- 第三轮复核时间：2026-12-02 09:09（GMT+8），见 §12；本轮生产代码仍为零改动，临时探针已移出仓库。
+
+---
+
+## 0. 修订记录（相对第一轮）
+
+第一轮在本环境无工具链的前提下完成，本轮工具链已由用户安装，因此部分结论必须更正。历史结论保留在此，不删除：
+
+| 第一轮结论 | 本轮复核结果 | 依据 |
+|---|---|---|
+| B1 阻塞：无 Flutter/Dart 工具链，`flutter test` 无法执行 | **已解除（附条件）**：SDK 位于 `D:\dev\flutter`（未入 PATH），依赖已解析；`flutter test` 可执行 | §1.1、§1.4 |
+| 无法获得测试基线 | **已获得**：29 例中 27 通过、2 例既有失败 | §1.5 |
+| 取消不会弹 toast（`AccountManager.onError` 只对非 POST 弹 toast） | **更正：会弹 toast**。`Request.post` 自身在 `catch` 后调用 `AccountManager.toast(e)`，与 method 无关 | §4.4 |
+| C1：顶部/底部弹幕不支持 `expired` | **已由运行时 widget 测试证实**（不再只是源码推断） | §5.1 |
+| 静态分析不可执行 | 已执行：0 error / 38 info（需先打 SDK 补丁，见 §2） | §1.4 |
+
+---
+
+## 1. 环境与基线
+
+### 1.1 工具链
+
+| 项目 | 项目约定 | 实际 | 证据 |
+|---|---|---|---|
+| Flutter | `pubspec.yaml` `environment.flutter: 3.47.9`；`.fvmrc` 同值；CI 用 `-version-file: pubspec.yaml` | **3.47.9 stable**，framework rev `c197ca5199`（2026-10-29），路径 `D:\dev\flutter`（**不在 PATH**） | `flutter --version` → `Flutter 3.47.9 • channel stable • Dart 3.13.7` |
+| Dart | 随 SDK | 3.13.7 | `dart --version` |
+| FVM | 仓库有 `.fvmrc` | 未安装；直接使用上述 SDK，版本号与 `.fvmrc` 一致 | `which fvm` → 无 |
+| 其他 SDK | — | `D:\dev\f350\flutter` = 3.50.1（Dart 3.14.0），**未被本仓库使用** | `git log -1` in SDK |
+| 依赖解析 | `.dart_tool` + pub cache | **已解析**：253 个包，`.dart_tool/version = 3.47.9`，源为 `pub.flutter-io.cn` 镜像 | `.dart_tool/package_config.json` |
+| OpenSpec CLI | 文档校验 | `openspec 2.2.0` | `openspec --version` |
+| OS | — | Windows 10.0.19044.5737 | `flutter doctor` |
+
+**工作区清洁度**：开工时 `pubspec.lock` 仅有镜像 URL 差异（219 行 `url:` 改动，**版本与 sha256 全部未变**，`grep -c` 非 url 差异 = 0），判定为 `pub get` 使用镜像的副产物；本轮结束时已 `git checkout` 还原。当前 `git status --short` 仅 `?? openspec/`。
+
+### 1.2 本轮为建立基线所做的环境处置（机器级，非仓库改动）
+
+| 步骤 | 内容 | 可复现命令/位置 |
+|---|---|---|
+| SDK 补丁 | 应用仓库自带 26 个补丁（与 CI 的 android 组合一致）：`modal_barrier, text_selection, mouse_cursor, image_anim, layout_builder, navigation_drawer, popup_menu, fab, null_safety_for_selectable_region, selectable_region, editable_text, text_field, scroll_position, scrollable, scrollable_gesture, draggable_scrollable_sheet, scaffold, text, text_painter, sliver, refresh_indicator, double_tap_gesture, media_query, bottom_sheet_android, scroll_view, navigator` | `git -C D:\dev\flutter apply D:\work\PiliPlus\lib\scripts\<name>.patch`（全部 `OK`） |
+| material_ui 补丁 | 8 个成功：`navigation_drawer, popup_menu, fab, text_field, scaffold, refresh_indicator, tabs, bottom_sheet_android`；`modal_barrier` 的 `--check` 失败（未应用） | 目标 `…\Pub\Cache\hosted\pub.flutter-io.cn\material_ui-1.11.0` |
+| native assets 开关 | `flutter config --enable-native-assets`（原为 `false`） | 不加此项 flutter 直接 toolExit：`Package(s) cnativeapi objective_c require the dart assets feature` |
+| MSVC | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` → **17.14.45 安装成功**，`cl.exe 14.44.35207` 可用 | `vswhere -requires …VC.Tools.x86.x64` → `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` |
+| Windows SDK | 机器上已有 `Windows Kits\10\Include\10.0.26100.0`（`windows.h`、`ucrt` 均在） | 无需额外安装；但见 §2.1 |
+
+> 说明：`flutter analyze` 在打补丁前为 **218 issues / 159 errors**（`MediaQuery.shortestSideOf`、`ScrollableGestureRecognizer`、`DraggableScrollableSheetScrollPosition` 等全部来自补丁注入的 API）。未打补丁的 SDK 无法作为基线，**必须打补丁**，这一点与 CI 一致。
+
+### 1.3 主用验收平台（0.4 登记项）
+
+用户确认：**Android 主 + Windows 辅**（Android 为必测平台；Windows 桌面作补充验证）。未运行平台一律标“未验证”。
+
+### 1.4 静态基线与文档校验
+
+```
+$ flutter analyze --no-pub
+38 issues found.   (error 数 = 0)
+# 全部为 info：deprecated_member_use（约 37 条，如 isFocusable / findChildIndexCallback / alpha）
+#              + package_names（PiliPlus 非小写下划线）
+```
+
+```
+$ dart format --output=none --set-exit-if-changed lib test
+Formatted 1394 files (1 changed) in 6.79 seconds.
+```
+→ **既有格式漂移 1 处**：`lib/pages/video/introduction/pgc/controller.dart`（非本变更引入，本轮未修改）。后续 7.1 的格式门禁需与此基线比较。
+
+```
+$ openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+Change 'add-multi-source-danmaku' is valid     (exit 0)
+```
+
+### 1.5 既有测试基线（**已实际运行**）
+
+```
+$ flutter test --no-pub test/pages test/utils -r expanded
+00:01 +27 -2: Some tests failed.
+```
+
+| 文件 | 用例数 | 通过 | 失败 |
+|---|---|---|---|
+| `test/pages/login/geetest/captcha_config_test.dart` | 7 | 7 | 0 |
+| `test/utils/accounts/deleted_account_test.dart` | 2 | 0 | **2** |
+| `test/utils/audio_quality_select_test.dart` | 4 | 4 | 0 |
+| `test/utils/cdn_url_test.dart` | 9 | 9 | 0 |
+| `test/utils/dlna_utils_test.dart` | 4 | 4 | 0 |
+| `test/utils/video_quality_select_test.dart` | 3 | 3 | 0 |
+| 合计 | **29** | **27** | **2** |
+
+**既有失败（后续必须与基线比较，不得计入本功能）**：
+
+```
+test/utils/accounts/deleted_account_test.dart:
+  late account changes cannot recreate a deleted account [E]
+  delete tombstone is active before asynchronous deletion completes [E]
+LateInitializationError: Field 'setting' has not been initialized.
+  package:PiliPlus/utils/storage.dart            GStorage.setting
+  package:PiliPlus/utils/storage_pref.dart 52:40 Pref._setting
+  package:PiliPlus/utils/accounts/account.dart   AnonymousAccount._buvid
+```
+判定：测试未初始化 `GStorage`/Hive 即触发 `Pref.buvid` 写入，属**既有测试环境缺陷**，与本变更无关。
+
+与本变更相关的既有测试：**无**。`test/` 下没有任何 danmaku / grpc / 播放器测试，本功能测试全部为新增。
+
+### 1.6 运行测试的必要前置（重要，后续所有任务都要用）
+
+本机 **`reg.exe` 与 `wmic.exe` 被宿主安全策略列入程序黑名单**（`flutter doctor` 报 `Flutter failed to run "reg query …"`）。这带来两个后果：
+
+1. `flutter doctor`、`flutter devices` 部分检查崩溃，**无法枚举设备**（见 §7 U1）；
+2. `flutter test` / `dart run` 会先执行 dependent packages 的 build hook（`cnativeapi` 需要 MSVC + Windows SDK，而 SDK 定位依赖 `reg query` / vcvars 的 registry 查询）→ 必然失败。
+
+本轮采用的**临时**规避方式（每次运行后立即还原，已核验还原：`hook` 目录存在、253 个包）：
+
+```
+# 1) flutter test：临时把 hook 目录移开，使 native assets 步骤无包可构建
+mv ~/AppData/Local/Pub/Cache/hosted/pub.flutter-io.cn/cnativeapi-0.5.10/hook \
+   ~/AppData/Local/Pub/Cache/hosted/pub.flutter-io.cn/cnativeapi-0.5.10/hook.disabled_for_probe
+flutter test --no-pub test/pages test/utils -r expanded
+mv …/hook.disabled_for_probe …/hook
+
+# 2) 单个 Dart 脚本：用去掉两个 hook 包的 package_config 运行
+dart --packages=D:/tmp/pkg_trim.json script.dart
+```
+
+性质说明：`cnativeapi` / `objective_c` 与弹幕、dio、http2 **无任何关系**，临时移除只影响 native assets 构建，不改变被测代码与依赖版本；但这**不是**可长期依赖的做法，必须由用户放开 `reg.exe`（安全中心 → 命令安全 → 程序黑名单）后改回标准 `flutter test`。
+
+---
+
+## 2. 任务证据
+
+> 下表为第二轮证据；第三轮复核见 §12，0.3/0.4 的最终勾选结论以 §12.7 为准。
+
+| 任务 | 实现位置 | 测试/验证 | 结果 | 证据或备注 |
+|---|---|---|---|---|
+| 0.1 记录工具链/平台/依赖/基线 | 本文件 §1 | 实跑 `flutter analyze`、`flutter test`、`dart format`、`openspec validate` | **完成（附 1 个环境前置条件）** | §1.4、§1.5；生产代码零改动 |
+| 0.2 gRPC 分段/空弹幕/失效/限流 + CancelToken | 无代码改动 | ①直连 gRPC 只读探针（`D:\tmp\grpcprobe`）②取消/重试运行时探针（真实 `RetryInterceptor`） | **通过** | §3 |
+| 0.3 expired/显示开关/全屏 PiP/过滤刷新/迟到响应 | 无代码改动 | 运行时 widget 探针 + 锁定 commit 源码走查 + 项目源码走查 | **通过（结论含 1 处设计冲突 C1、1 处任务前提不成立 C2、1 处新风险 C6）** | §4、§5 |
+| 0.4 场景验收矩阵 + 设计 §14 默认值 | 本文件 §6/§7 | 规格逐条编号映射 | **完成，待评审确认** | 22 需求 / 50 场景 + 11 条默认值 |
+
+---
+
+## 3. 技术验证（0.2）
+
+### 3.1 调用方式（来源：本仓库源码）
+
+- 端点 `HttpString.appBaseUrl + GrpcUrl.dmSegMobile`（`lib/grpc/url.dart:18`、`lib/http/constants.dart:5`）
+- 帧格式 `1B 压缩标志 + 4B 大端长度 + payload`（`grpc_req.dart:22-31`）
+- `segmentIndex` **1 基**：`PlDanmakuController.queryDanmaku` 传 0 基，`DmGrpc.dmSegMobile` 写 `segmentIndex + 1`（`pages/danmaku/controller.dart:46-49`、`grpc/dm.dart:17`）
+- 匿名可用（无 access_key、无 buvid），来源加载不依赖登录态
+- `DmGrpc.dmSegMobile` 已固定 `isolate: true`（`grpc/dm.dart:21`），大响应走 `compute()`（阈值 `_isolateSize = 256KB`，`grpc_req.dart:14,73`）
+
+复跑命令：`python D:\tmp\grpcprobe\run_verify.py`
+
+### 3.2 分段完整性（2026-12-01 22:36 实测）
+
+| 场景 | CID / 时长 | 分段 | 结果 |
+|---|---|---|---|
+| UGC 短视频 | `137649199` / 213s | seg1 | `grpc-status 0`，**10 712 条**，1 213 339 B，907 ms |
+| 同上越界 | 同上 | seg2 | `grpc-status 2`，`-304`，0 B |
+| UGC 长视频 | `43931927568` / 4239s | seg1/5/11/12/13 | seg1=5 条、seg5=1 条、**seg11=0 条**、seg12=3 条均 `status 0`；**seg13 → `-304`** |
+| PGC 分集 | `326840841` / 1436s | seg1/4/5 | seg1=**16 875 条 / 1 719 678 B**、seg4=**17 266 条 / 1 809 914 B**；**seg5 → `-304`** |
+| 不存在的 CID | `999999999999` | seg1 | `grpc-status 0`，**0 条**，5 B |
+| 非法 CID | `0` | seg1 | `grpc-status 2`，`-400` |
+
+结论（与第一轮一致，本轮复测确认）：
+
+1. 分段数 = `ceil(duration / 360)`，最少 1 段；213s→1、4239s→12、1436s→4，全部与实测一致。
+2. **越界不是空成功，而是 `-304`**：绝不能“探测到空分段为止”，也**不得多请求一段**（详情时长比实际分段略大时会整来源失败，见 C7）。
+3. **失效 CID 与“零弹幕”在 gRPC 层不可区分**（都是 `status 0` + 0 条）→ 来源有效性只能由 `VideoHttp.videoIntro` 判定。
+4. 单段 1.2～1.8 MB 远超 256 KB 阈值 → isolate 解析是常态。
+5. 像素材本身在变：同一 PGC 分集两次采样条数不同（16873/16875），压力基线应以“万级/7 MB”量级而非固定条数表述。
+
+### 3.3 并发与限流
+
+| 方式 | 结果 |
+|---|---|
+| 10 并发同段 | 10/10 `status 0`，总耗时 208 ms，最大 206 ms |
+| 第一轮 30 并发 | 29×`status 0` + 1×HTTP 502（无 `grpc-status`） |
+| `-412` 风控 | **两轮均未复现**，具体形态**未验证** |
+
+### 3.4 CancelToken 运行时行为（**本轮新增实测**）
+
+被测对象：仓库真实文件 `lib/http/retry_interceptor.dart` + `dio 5.11.1`（未改动）。两种运行方式结论一致：
+
+```
+$ dart --packages=D:/tmp/pkg_trim.json _probe_cancel.dart
+PASS  retryable connectionError bounded by count  ->  type=connectionError attempts=3 (1 + count2)
+PASS  success stops retrying                      ->  status=200 attempts=2
+PASS  cancel is not retried                       ->  type=cancel attempts=1 elapsed=34ms isCancelled=true
+PASS  cancel returns before retry backoff         ->  elapsed=34ms (backoff would be 200ms/次)
+PASS  cancel indistinguishable at value level     ->  AccountManager.dioError(.cancel) = "请求已被取消，请重新请求"
+RESULT: all checks passed
+```
+
+同两组断言在 `flutter test` 下也通过（临时文件，已删除）：`retryable network error is retried up to _count then surfaces`、`cancelled request is NOT retried and surfaces as cancel`。
+
+代码链路（锁定版本）：
+
+| 环节 | 事实 | 位置 |
+|---|---|---|
+| `GrpcReq.request` 无取消入口 | 签名只有 `isolate`，`Request().post` 未传 `cancelToken` | `grpc_req.dart:54-64` |
+| 底层支持 | `Request.post/get/request/downloadFile` 均接受 `CancelToken?` 并透传 dio | `http/init.dart:256-366` |
+| 重试拦截器 | 仅对 `connectionError/connectionTimeout/sendTimeout/unknown` 重试，`_rt` 计数封顶 `_count`；`cancel` 走 `default` → `handler.next(err)`，不重试；`err.response != null`（502）也不重试 | `http/retry_interceptor.dart:18-79` |
+| 取消被“错误化” | `Request.post` 捕获 `DioException` → 返回 `Response(data:{'message': …})`；`dioError(.cancel)` = `'请求已被取消，请重新请求'` → `GrpcReq` 见 `Map` 即返回 `Error(...)` | `http/init.dart:290-310`、`account_mgr.dart:247-259` |
+| **取消会弹 toast（更正）** | `Request.post` 的 `catch` 内直接调用 `AccountManager.toast(e)`；`toast` 仅在 URL 命中 `skipShow`（heartbeat、`seg.so`、`himg` 等）时静默，`app.bilibili.com/...DmSegMobile` **不在**其中 | `http/init.dart:301`、`account_mgr.dart:163-181` |
+
+**实现必须遵守的约束（否则违反规格）**：
+
+1. 取消在返回值上与真实失败**同形**：调用方必须先查 `cancelToken.isCancelled`，再决定“静默丢弃”还是“标记来源失败”，否则关面板/切目标会显示成来源错误。
+2. **取消会触发用户可见 toast**（本轮更正第一轮结论）。任务 2.1 必须解决：或让 `GrpcReq` 层对“已取消”不产生 toast（例如在 `GrpcReq.request` 内先判定 `isCancelled` 后直接返回，避免走 `Request.post` 的错误分支），或在来源加载路径上抑制 toast。**不得**用“取消本来就不弹 toast”的错误假设继续实现。
+3. 取消不会抛异常，repository 不能靠 `try/catch` 捕获取消。
+4. 重试有界（`_count` 次），502/超时是整段失败 → 与设计“任一必需分段失败即丢弃暂存”一致，由用户手动重试。
+
+---
+
+## 4. 技术验证（0.3 静态事实，锁定版本）
+
+### 4.1 弹幕显示开关
+
+- `enableShowDanmaku` 是 `PlPlayerController` 的 `RxBool`（`pl_player/controller.dart:200`），只影响：`PlDanmaku.build` 的 `AnimatedOpacity`（`pages/danmaku/view.dart:177-182`）、`videoPositionListen` 早退（`:95`）、`initState` 是否立即 `queryDanmaku`（`:54-62`）。
+- 切换开关**不重建 `_PlDanmakuState`**（`Obx` 只重建 `build`），`_plDanmakuController` 与已加载分段保留 → **已加载数据不会因开关重复下载**。
+- 约束：多源控制器**不得**把“恢复/重载”挂到可见性变化上。
+
+### 4.2 全屏 / PiP
+
+- `PlDanmaku` 的 key 是 `ValueKey(videoDetailController.cid.value)`（`pages/video/view.dart:1238`）。
+- 全屏：`didUpdateWidget` 只 `updateOption`（`view.dart:69-80`）→ State 与控制器保留。
+- 桌面 PiP：只改窗口尺寸/`isDesktopPip` → 结构不变。
+- **Android PiP + `pipNoDanmaku`**：`view.dart:1234-1236` 把 `danmuWidget` 置 `null` → `PlDanmaku` **被卸载**（`dispose`）→ 退出 PiP 后 `initState` 重建 → **再次 `queryDanmaku`**。外层 `build` 还会按 `isPipMode`/横竖屏切换不同 `child`（`:1260-1275`），子树类型变化。
+- 结论：**真实风险**——PiP 卸载重建会导致外部来源重复恢复/重复下载；设计 §14 只覆盖了“弹幕显示开关”，未覆盖该路径（C6）。
+
+### 4.3 过滤刷新入口
+
+- `RuleFilter` 只在**入库时**生效：`handleDanmaku` 内 `filters.remove(element)`（`pages/danmaku/controller.dart:83`）；`RuleFilter.remove` 是纯谓词（`models/user/danmaku_rule.dart:37-41`）。
+- 规则唯一改动点是屏蔽页 `dispose()`：`plPlayerController.filters = RuleFilter.fromRuleTypeEntries(...)`（`pages/danmaku_block/view.dart:44-49`）。
+- `_dmSegMap` 只有 4 处引用，全部在 `pages/danmaku/controller.dart`（声明 29 / 清空 34 / 写入 89 / 读取 103），**全仓库没有“规则变化后重建桶”的流程** → 任务 3.6 的前提不成立（C2）。
+- 类型屏蔽（顶/底/滚动/特殊）与彩色/权重屏蔽属渲染/发射期语义（`danmaku_options.dart`、`view.dart:117-155`），外部条目一旦进入同一发射循环即自动一致。
+
+### 4.4 销毁后迟到响应
+
+- `queryDanmaku` 先 `_requestedSeg.add` 再 `await`，**无代次/销毁检查**（`controller.dart:42-49`）。
+- 迟到路径：`compute(_parse, …)` 返回 → `handleDanmaku` 写入已被 `dispose()` 清空的 `_dmSegMap`（`:33-36`），可能 `_plPlayerController.dmState.add(_cid)`（`:51-54`）。
+- 不崩溃、无 UI 更新，但会向已销毁控制器写入可观察状态；当前代码**不提供**规格要求的代次保护 → 任务 3.5 必须自建 generation/revision/disposed 门禁（C5）。
+
+### 4.5 其他约束
+
+- `handleDanmaku` **原地修改** `DanmakuElem`（`isSelf` `:69`、`count` `:76-79`）→ 外部来源必须**先克隆再转换**。
+- 同文合并 `uniques` 是**单次调用内**局部 Map（`:63`），即按分段去重，不是跨段全局去重。
+- `VideoDanmaku` 为普通类，`DanmakuContentItem.extra` 是 `final T?`（锁定版）→ 增加 `sourceId/sourceCid/sourceTitle` **不需要改依赖**；`text` 是 `final`，正文不会被改写。
+- 屏幕弹幕列表遍历 `ctr.staticDanmaku/scrollDanmaku/specialDanmaku`（`header_control.dart:1512-1519`），点赞用 `plPlayerController.cid!`（`:1556`）、撤回同（`:1586-1590`）、举报用 `extra + ctr`（`:1594-1598`）。
+- `Part` 含 `cid/page/part/duration`（`models_new/video/video_detail/page.dart:4-40`），`VideoDetailData.pages`/`hasParts` 可支撑逐 P 时长与多 P 展开；`videoIntro` 只需 `bvid` 且带 Wbi 签名（`http/video.dart:375-386`）。
+
+---
+
+## 5. 技术验证（0.3 运行时，本轮新增）
+
+### 5.1 `expired` 的真实语义 —— 运行时证实（对应 C1）
+
+临时 widget 测试（已删除）直接驱动 `canvas_danmaku`（锁定 commit `435063d0`）的 `DanmakuScreen`，`--lazyTick` 需要 11 帧才触发，故每次观察前 pump 14×20 ms：
+
+```
+$ flutter test --no-pub test/_probe_tmp/expired_probe_test.dart
++1 scroll: expired=true removes the item
++2 static (top): expired=true does NOT remove the item
++3 static (bottom): expired=true does NOT remove the item
++4 expired=false control: static item survives as expected
++5 clear() wipes all three collections
+All tests passed
+```
+
+源码对应关系（`danmaku_screen.dart`）：
+
+| 集合 | 移除条件 | 是否响应 `expired` |
+|---|---|---|
+| 滚动 `_scrollDanmakuItems` | `item.expired \|\| (!suspend && drawTick!=null && tick-drawTick >= durationMs)`（`:451-455`） | **是** |
+| 静态 `_staticDanmakuItems` | `!suspend && drawTick!=null && tick-drawTick >= staticDurationMs`（`:457-460`） | **否** |
+| 高级 `_specialDanmakuItems` | `item.expired \|\| (drawTick!=null && tick-drawTick >= duration)`（`:462-467`） | **是** |
+| `_clear()` | 清空三类（`:298-309`） | —（会误伤原生，不可用于单来源失效） |
+
+补充：`_lazyTick` 每 11 tick 执行（`_tick` `:130-135`），60 fps 下约 180 ms 一次；`_pause()` 直接 `_ticker.stop()`（`:279-286`）→ **暂停期间任何类型都不会被移除**；`DanmakuController` 无单条移除 API（`danmaku_controller.dart:6-30`），只有 `addDanmaku/pause/resume/clear/updateOption` 与三个集合。
+
+**冲突结论**：设计 §5 / 任务 3.4 的“遍历滚动、顶部/底部和特殊弹幕，统一标记 `expired`”**不成立**——顶部/底部不响应，且暂停时全部不生效。按约定不擅自绕过，提交设计评审（C1）。
+
+### 5.2 其余 0.3 项
+
+| 项 | 方式 | 结论 |
+|---|---|---|
+| 弹幕显示开关 | 源码 | 不重建 State，不重复下载（§4.1） |
+| 全屏 | 源码 | 不重建（§4.2） |
+| 桌面 PiP | 源码 | 不重建（§4.2） |
+| Android PiP + `pipNoDanmaku` | 源码 | **会卸载重建 → 重复恢复风险**（C6） |
+| 过滤刷新入口 | 源码 | **不存在原生重建流程**（C2） |
+| 销毁后迟到响应 | 源码 | 无代次保护，会写入已销毁状态（C5） |
+| PiP/全屏下 State 是否保留 | 真机 | **未验证**（无法枚举设备，见 U1） |
+
+---
+
+## 6. 规格场景验收矩阵（0.4）
+
+方式：`A` 自动化测试，`M` 真机/模拟器人工，`S` 静态/只读验证（只用于服务端或依赖行为，不单独作为功能完成依据）。
+状态：`待实现` = 功能未开发；`服务端已确认` = 本轮只读证据已固定服务端前提；`前提已固定` = 依赖行为已用运行时/源码确认。
+
+### 6.1 capability `multi-source-danmaku`（13 需求 / 30 场景）
+
+| ID | 场景 | 方式 | 测试数据 | 通过标准 | 状态 |
+|---|---|---|---|---|---|
+| MSD-1.1 | 在线视频合并 UGC 来源 | A+M | UGC `BV1GJ411x7h7` / PGC 咒术回战 ep1 | 来源加载并进入合流 | 待实现 |
+| MSD-1.2 | 本地文件或直播页面 | A+M | 本地文件、直播间 | 无入口、不创建任务 | 待实现 |
+| MSD-1.3 | 来源视频不可用 | A+M | 无效 BV、失效/受限视频、缺 CID | 显示原因，原生不受影响 | 待实现（前提：失效 CID 在 gRPC 返回 0 条，§3.2） |
+| MSD-2.1 | 输入完整视频链接 | A+M | `https://www.bilibili.com/video/BV1GJ411x7h7` | 展示标题/UP/分 P | 待实现 |
+| MSD-2.2 | 选择关键词搜索结果 | A+M | mock 首批结果 | 仅选中项成为来源，不导航 | 待实现 |
+| MSD-3.1 | 重复添加同一分 P | A+M | 同一 CID 两次 | 仅一个实例，数量不翻倍 | 待实现 |
+| MSD-3.2 | 同 BV 两个分 P | A+M | 多 P 视频 P1/P2 | 两个独立来源 | 待实现 |
+| MSD-4.1 | 加载长视频来源 | A+M | `43931927568`（12 段） | 全段请求，峰值 ≤ 3 | 待实现（服务端已确认 12 段 + 越界 `-304`） |
+| MSD-4.2 | 仅展开多分 P 详情 | A+M | 多 P 详情 | 只读元数据，正文请求数 0 | 待实现 |
+| MSD-5.1 | 新来源中途失败 | A | mock 第 2 段失败 | 不入播放，可重试/移除 | 待实现 |
+| MSD-5.2 | 批量部分失败 | A+M | 1 有效 + 1 失效 | 成功项独立生效 | 待实现 |
+| MSD-5.3 | 已有来源刷新失败 | A | 已就绪 + mock 失败 | 保留旧桶与偏移 | 待实现 |
+| MSD-6.1 | 连续修改偏移 | A | 0 → +10s → +20s | 结果 = 原始 +20s | 待实现 |
+| MSD-6.2 | 负偏移产生负时间 | A | offset ≤ `-progress` | 不进入时间轴，零点无堆积 | 待实现 |
+| MSD-7.1 | 原生 + 两来源共同播放 | A+M | 原生 + 两个偏移来源 | 同一画面层按各自时间显示 | 待实现 |
+| MSD-7.2 | 不添加任何外部来源 | A+M | 普通播放（**回归门禁**） | 与基线一致（基线见 §1.5） | 待实现（对应 3.1） |
+| MSD-7.3 | 不同来源同文弹幕 | A | 两来源同文本不同 ID | 不误判同源重复；同文计数语义不变 | 待实现（前提：`uniques` 为分段内局部，§4.5） |
+| MSD-8.1 | 移除一个来源 | A+M | 2 来源移除 1 | 仅目标消失，其它不变 | 待实现（**依赖 C1 结论**） |
+| MSD-8.2 | 清空全部来源 | A+M | 2 来源清空 | 外部与配置移除，原生正常 | 待实现 |
+| MSD-9.1 | 播放中调整偏移 | M | 播放态改偏移 | 不暂停、不 seek | 待实现 |
+| MSD-9.2 | 暂停时移除来源 | M | 暂停态移除 | 保持暂停，位置不变 | 待实现（**依赖 C1**：暂停时 `expired` 不生效，§5.1 已实测） |
+| MSD-10.1 | 加载中快速切分 P | A+M | 连续 20 次切 CID | 旧结果不进入新目标 | 待实现（现有代码无保护，§4.4） |
+| MSD-10.2 | 销毁后请求完成 | A | dispose 后放行 mock | 结果丢弃、无 UI 更新 | 待实现（§4.4） |
+| MSD-11.1 | 重进同一目标分 P | A+M | 退出后重进 | 恢复配置并重新下载，偏移保留 | 待实现 |
+| MSD-11.2 | 切到同 BV 另一分 P | A+M | 同 BV 两 CID | 不套用前一 CID 集合 | 待实现 |
+| MSD-11.3 | 存储损坏 | A | 非法 JSON/版本不符/缺 CID | 跳过坏条目，播放器正常启动 | 待实现 |
+| MSD-12.1 | 点赞外部弹幕 | A（mock 写接口） | 外部条目 | 使用来源 CID + 原始 ID | 待实现（现网用目标 CID：`header_control.dart:1556`） |
+| MSD-12.2 | 自己发送的外部弹幕 | A+M | `isSelf` 外部条目 | 无撤回入口，复制可用 | 待实现 |
+| MSD-13.1 | 两个大来源共同播放 | A+M | PGC 约 1.7 万条/段 ×1 + UGC 大来源 | 连续 seek 只读当前桶，不重下载 | 待实现（真实量级见 §3.2） |
+| MSD-13.2 | 大批量恢复时取消 | A+M | 多来源恢复中切目标 | 未开始任务停止，旧目标不生效 | 待实现（取消语义见 §3.4） |
+
+### 6.2 capability `danmaku-part-alignment`（9 需求 / 20 场景）
+
+| ID | 场景 | 方式 | 测试数据 | 通过标准 | 状态 |
+|---|---|---|---|---|---|
+| PA-1.1 | 只选第三分 P | A+M | 4 分 P 只勾 P3 | 仅 P3 建任务 | 待实现 |
+| PA-1.2 | 未选择分 P | A+M | 空选择点合并 | 提示且请求数 0 | 待实现 |
+| PA-2.1 | 单分 P 来源 | A+M | 1 分 P | 不显示顺延面板，可用普通偏移 | 待实现 |
+| PA-2.2 | 重新打开多分 P 来源 | A | 曾开启顺延后重开 | 开关仍关闭 | 待实现 |
+| PA-3.1 | 解析合法时长 | A | `420` / `7:00` / `1:02:03` / ` 7:00 ` | 420 / 420 / 3723 / 420 | 待实现 |
+| PA-3.2 | 无效时长 | A | `abc` / `1:60` / `-1` / `1.5` / `1::2` / `7:` / 溢出 | 无效，不当作 0 | 待实现 |
+| PA-4.1 | 只填本集有效时长 | A | 4 分 P，24:00 | 每 P 候选 6:00 | 待实现 |
+| PA-4.2 | 等长覆盖其他输入 | A | 等长 7:00 + P 独立 5:00 + 本集 24:00 | 全部采用 7:00 | 待实现 |
+| PA-4.3 | 尾部单独填写无等长 | A | 仅末 P 3:00 | 末 P 3:00，其余均分 | 待实现 |
+| PA-5.1 | 选 P1/P2/P4 | A | 7:00/7:00/3:00 | 偏移 0 / 420 / 840 | 待实现 |
+| PA-5.2 | 取消中间分 P | A | 取消 P2 重算 | P4 变 420 | 待实现 |
+| PA-5.3 | 首个已选分 P 无时长 | A | P1 无、P2 7:00 | P2 偏移 0 | 待实现 |
+| PA-6.1 | 修改时长后重算 | A | 7:00 → 6:00 | 420 → 360，不出现 780 | 待实现 |
+| PA-6.2 | 关闭顺延模式 | A+M | 关闭开关 | 隐藏输入/预览，恢复普通偏移 | 待实现 |
+| PA-7.1 | 连续输入总时长 | A（fake_async） | 连续键入 `24:00` | 停止 350 ms 后仅算一次 | 待实现 |
+| PA-7.2 | 合计不一致 | A+M | 24:00 vs 合计 21:00 | 显示不一致提示，仍可确认 | 待实现 |
+| PA-7.3 | 无任何有效输入 | A+M | 开关开、全空 | 提示填写方式，无伪造顺延 | 待实现 |
+| PA-8.1 | 片长与有效时长不同 | A+M | 片长 30:00、有效 24:00 | 二者并存，仅按 24:00 累计 | 待实现 |
+| PA-9.1 | 重开同一来源 | A+M | 填本集/等长后重开 | 两项回填，逐 P 值不恢复 | 待实现 |
+| PA-9.2 | 保存状态失败 | A | mock 写入抛错 | 当前输入仍可用 | 待实现 |
+
+统计：**需求 22 / 场景 50**，无“仅凭编译通过即算通过”的条目。
+
+---
+
+## 7. 设计第 14 节边界默认值登记（0.4）
+
+| # | 边界 | 默认值/行为 | 验证方式 | 现状 |
+|---|---|---|---|---|
+| 1 | 目标 CID 与来源 CID 相同 | 拒绝创建并提示，原生不变 | A | 待实现 |
+| 2 | 全部段成功但 0 条 | 就绪 0 提交，不按失败、不无限重试 | A + S | ✅ 服务端已确认（seg11 = 0 条、`status 0`） |
+| 3 | 目标时长未知 | 只排除负时间；时长后到仅本地重建 | A | 待实现 |
+| 4 | 关键词搜索范围 | 首批结果可选即可；分页/排序非必需 | A+M | 待实现 |
+| 5 | 弹幕显示开关 | 只控可见性；不重复恢复/下载；CID 变化照常释放 | A+M | 部分：开关不重建 State 已确认（§4.1） |
+| 6 | 自动恢复轮次 | 每 generation 最多一轮 | A | 待实现 |
+| 7 | 退后台/断网 | 保留已就绪来源，无无界后台重试 | A+M | 待实现（重试上限 §3.4） |
+| 8 | 会话写入 | 应用级单队列或全局修订 | A | 待实现 |
+| 9 | 有效时长文本 | 去首尾空白；整数秒/`mm:ss`/`hh:mm:ss`；秒与分秒 0…59；负数/小数/多冒号/缺段/越界/溢出无效 | A | 待实现 |
+| 10 | 平台声明 | 未实跑平台只能标“未验证” | 流程 | ✅ 本文件按此执行；主用平台已登记为 Android 主 + Windows 辅 |
+| 11 | 任务勾选口径 | 需代码差异 + 测试/验证记录 | 流程 | ✅ 0.1/0.3/0.4 按此判定 |
+
+补充登记（可复跑的技术默认值）：
+
+- 分段数 `ceil(durationSeconds / 360)`，最少 1 段；**禁止多请求一段**（越界 `-304`，§3.2）。
+- 分段失败判定：任一必需段非 `status 0` 或解析失败 → 整来源失败，保留旧版本。
+- 取消判定：必须用 `cancelToken.isCancelled` 显式判定，且需处理 §3.4 的 toast。
+- 禁止“请求到空分段为止”。
+- 失效来源判定只来自 `videoIntro`，不来自弹幕接口。
+- 压力基线：单段真实量级约 **1.7 万条 / 1.8 MB**，单分集约 **6.6 万条 / 7 MB / 4 段**；7.3 应以该量级 + 构造 5000 条两级指标验收。
+
+---
+
+## 8. 阻塞与待评审事项
+
+| 编号 | 级别 | 问题 | 证据 | 建议 |
+|---|---|---|---|---|
+| **C1** | **阻塞（设计冲突）** | 顶部/底部弹幕**不响应 `expired`**，且暂停时任何类型都不移除 → 设计 §5 / 任务 3.4 不成立 | §5.1（运行时 5 用例 + 源码行号） | 评审三选一：①仅滚动/高级用 `expired`，静态项等自然到期并在规格写明；②扩展依赖支持显式移除（违反“不新增依赖”）；③接受暂停期不消失并写入规格 |
+| **C2** | 高（任务前提不成立） | 任务 3.6 假设存在“过滤规则变化 → 重建原生数据”的流程，实际不存在 | §4.3 | 建议只重建**外部**桶（原生零行为变化），并把“原生重建”另立变更 |
+| **C6** | 高（新） | `pipNoDanmaku` 下 Android PiP 卸载 `PlDanmaku`，退出后重建 → 外部来源可能重复恢复/下载 | §4.2 | 建议评审补充“恢复与 `PlDanmaku` 生命周期绑定、PiP 重建不重复恢复”的规则 |
+| **C4** | 中（已升级） | 取消与真实失败同形，**且会弹 toast**（本轮更正） | §3.4 | 2.1 必须显式判定 `isCancelled` 并抑制 toast，并在 2.5 固定该行为 |
+| **C3** | 中 | 失效 CID 与零弹幕不可区分；`-304`/`-400` 不带 `Grpc-Status-Details-Bin`，`Error.code` 恒为 `null` | §3.2 | 来源有效性只由 `videoIntro` 判定；错误分类另立方案 |
+| **C5** | 中 | 现有 `PlDanmakuController` 无代次/销毁保护 | §4.4 | 3.5 自建 generation/revision/disposed 门禁 |
+| **C7** | 低 | 详情时长略大于实际分段数时，多请求一段会 `-304` 导致整来源失败 | §3.2 | 建议明确“末段 `-304` 视为空”或“以实际返回段数收敛”，确认后写入 2.4 测试 |
+| **B2** | **阻塞（环境）** | 宿主安全策略黑名单禁止 `reg.exe`/`wmic.exe` → `flutter test`、`dart run`、`flutter doctor`、`flutter devices` 均受限；本轮的规避手段（临时移走 `cnativeapi/hook`）不可长期使用 | §1.6、§1.1 | 请在 **安全中心 → 命令安全 → 程序黑名单** 放开 `reg.exe`（无需放开 `wmic.exe`），随后用标准 `flutter test` 复跑 §1.5 |
+
+---
+
+> **2026-12-02 复测：B2 已解除。** `reg.exe` 可正常执行，`flutter doctor` / `flutter devices` 不再崩溃，标准 `flutter test --no-pub` 已无需临时移走 `cnativeapi/hook`（详见 §12.2）。原 B2 记录保留作为历史。
+
+> **2026-12-02 复测更正 C3**：`-304`/`-400` 实际携带 `grpc-status-details-bin`，`GrpcReq` 可解析出 `Error.code == -304/-400`；原“不带 details-bin、code 恒 null”的记录不成立。证据见 §16.3；原 C3 行保留作为历史。
+
+## 9. 未验证项（明确保留，不得当作通过）
+
+1. `flutter test --no-pub` 在**未做 hook 规避**时的标准运行 —— **2026-12-02 已解除**（§12.2 实测通过；B2 不再阻塞）。
+2. `dart format --set-exit-if-changed` 对全量仅报 1 个既有文件，该文件是否影响后续门禁 —— 未修复，仅登记；第三轮复跑结果相同（§12.2）。
+3. 取消是否真正中断 HTTP/2 流、`compute()` 已启动后取消的解析行为 —— 仅到“不重试、立即返回”的层面（§3.4、§12.4）。
+4. `expired` 置位后滚动/高级弹幕的真实消失时延（推算 ≈180 ms）—— 测试环境为帧驱动，真机时延未测。
+5. 全屏 / Android PiP / 桌面 PiP 下 `PlDanmaku` State 是否保留 —— 静态判断，**真机未验证**（§12.5 复核仍无真机证据）。
+6. `-412` 风控形态、`DmSegMobileReply.state == 1`（UP 主关闭弹幕）样本 —— 未取得。
+7. PGC 目标侧 `videoIntro` 适用性、关键词搜索在应用内的可用性 —— 属任务 2.2。
+8. **任意平台的真机播放验收 —— 全部未开始**；第三轮 `flutter devices` 已可枚举（Windows desktop / Edge），但 **Android 设备未连接**，且 Android SDK 35.0.0 仍低于 Flutter 要求的 36（§12.2）。
+9. Android SDK 35.0.0 < Flutter 要求的 36 —— 影响 Android 构建/真机，暂不影响单元测试。
+10. `pubspec.lock` 被 `pub get` 改写为镜像 URL 的副作用 —— 已还原，但再次 `pub get` 会重现。
+
+---
+
+## 10. 门禁结论与勾选建议
+
+**第二轮结论（历史）：第一阶段门禁“部分通过”。可继续做 1.1～2.5，但 3.x 之前必须先裁决 C1/C6，且真机验收在放开 `reg.exe` 前无法开始。**（原文保留）
+
+**第三轮结论（2026-12-02）：0.1/0.2 证据可复现，B2 已解除；0.3/0.4 仍受 C1/C2/C6 阻塞，按任务 0.4 不得开始任务 1。详见 §12.7。**
+
+按执行手册 §6 的六个问题逐条回答：
+
+| 门禁问题 | 结论 | 证据 |
+|---|---|---|
+| 任意来源 CID 能否取得完整分段？ | **能**（短/长 UGC 与 PGC 均实测；分段数=ceil(dur/360)，越界 `-304`） | §3.2 |
+| 空弹幕能否识别为成功 0？ | **能**（seg11/失效 CID 均 `status 0` + 0 条，payload 5～202 B） | §3.2 |
+| 取消是否有效？是否仍有结果失效保护？ | **有效**：不重试、34 ms 返回、`isCancelled` 可用；**但会弹 toast**，且结果失效保护必须自建（现有代码没有） | §3.4、§4.4 |
+| 外部 item 能否单独从当前屏幕移除？ | **部分能**：滚动/高级可（运行时证实）；**顶部/底部不能，且暂停时全部不能** → C1 阻塞 | §5.1 |
+| 弹幕开关与 PiP 是否带来重复控制器/重复恢复？ | 开关**不会**；`pipNoDanmaku` PiP **会卸载重建** → C6 需裁决 | §4.1、§4.2 |
+| 主用平台与素材能否实际执行？ | 平台已登记（Android 主 + Windows 辅），但**设备无法枚举**、Android SDK 版本不足、素材未登记 → **暂不可执行** | §1.3、§9 U1 |
+
+> 第三轮勾选建议见 §12.7；第二轮表格保留作为历史。
+
+勾选建议（本轮**未修改** `tasks.md`，仅建议）：
+
+| 任务 | 建议 | 理由 |
+|---|---|---|
+| 0.1 | **可勾选（附条件）** | 工具链/平台/依赖/基线均已实测记录；29 例中 27 通过、2 例既有失败已归因。条件：B2 放开后需用标准 `flutter test` 复跑一次并回填 §1.5 |
+| 0.2 | **可勾选** | 服务端行为实测 + 取消/重试运行时验证；同时更正了“取消不弹 toast”的错误结论并写入约束 |
+| 0.3 | **不勾选** | 发现并运行时证实 C1 设计冲突（静态弹幕不响应 `expired`）、C2 前提不成立、C6 新风险；PiP/全屏与迟到窗口运行期仍未验证 |
+| 0.4 | **建议评审确认后勾选** | 矩阵与默认值已完备（50 场景 + 11 条默认值），但任务要求“无阻塞性开放问题”，而 C1/C6/B2 尚未裁决 |
+
+---
+
+## 11. 最终验收（占位，未开始）
+
+- OpenSpec strict：`Change 'add-multi-source-danmaku' is valid`（2026-12-01、2026-12-02 复跑）
+- 自动化结论：既有 29 例 27 通过 / 2 既有失败；第三轮标准 `flutter test --no-pub` 复跑一致；临时探针 5 例通过（4 cancel + 1 expired），已移出仓库
+- 独立评审结论：未开始
+- 用户 UAT：未开始
+- 验收日期：—
+- 最终状态：**4.5 已完成，5.x 未开始**（截至 §25：0.1～0.4、1.1～2.5、3.1～3.6、4.1～4.5 已勾选；任务 5～7 未开始）
+
+---
+
+## 12. 第三轮复核记录（2026-12-02）
+
+### 12.1 范围与工作区
+
+- 本轮只执行 tasks.md 的 0.1～0.4，未开始任务 1，未改生产代码。
+- 未新增依赖，未修改生成的 protobuf，`pubspec.lock` 未被改写。
+- 仓库 HEAD 仍为 `217fb54f5`；`git status --short` 仅 `?? .workbuddy/`、`?? openspec/`。`.workbuddy/` 为本轮开始前已存在的外部目录，未触碰。
+- 临时探针：`test/_probe_tmp/cancel_probe_test.dart`、`test/_probe_tmp/expired_probe_test.dart`；运行后已删除，副本保存在 `D:\tmp\danmaku_probe_20261202\`，不计入功能交付。
+- 临时探针首次并行运行曾因 `expired_probe_test.dart` 对 `ConstantTween` 误用 `const` 而编译失败；修正后两个探针分别运行通过。该失败只属于临时验证代码，未影响生产代码。
+- gRPC 只读探针复用 `D:\tmp\grpcprobe\run_verify.py`。
+
+### 12.2 环境与基线复跑（0.1）
+
+| 项 | 第三轮结果 | 证据 |
+|---|---|---|
+| Flutter | 3.47.9 stable，framework `c197ca5199`（2026-10-29），engine `89c39edfdf`；Dart 3.13.7 | `flutter --version` |
+| 项目约定 | `.fvmrc` = 3.47.9；`pubspec.yaml` `environment.flutter: 3.47.9`、`sdk: >=3.13.0` | 文件读取 |
+| 依赖 | 253 个包；`.dart_tool/version = 3.47.9`；`pubspec.lock` 无 git 改动 | `.dart_tool/package_config.json`、`git status` |
+| B2 环境阻塞 | **已解除**：`reg.exe` 可执行，`flutter doctor` / `flutter devices` 正常，`flutter test` 不再需要临时移走 `cnativeapi/hook` | `flutter devices` 返回 Windows/Edge；标准测试通过 |
+| 设备 | 2 个：Windows (desktop, windows-x64)、Edge (web)；**无 Android 设备** | `flutter devices` |
+| Android 工具链 | Android SDK 35.0.0；Flutter 要求 36 与 BuildTools 28.0.3；licenses 已接受；emulator version unknown | `flutter doctor -v` |
+| Windows 工具链 | VS BuildTools 2022 17.14.45；Windows 10 SDK 10.0.26100.0 | `flutter doctor -v` |
+| 网络 | `flutter doctor` 检查 `maven.google.com` 超时；不影响单元测试 | `flutter doctor -v` |
+| 静态分析 | `flutter analyze --no-pub`：**38 issues / 0 error**（37 条左右 deprecated_member_use + package_names），耗时 17.6 s，exit 1（info 也会使命令非零） | 与第二轮 38 issues 基线一致 |
+| 格式检查 | `dart format --output=none --set-exit-if-changed lib test`：1394 files，**1 changed**，为既有 `lib/pages/video/introduction/pgc/controller.dart`，非本变更引入 | 与第二轮基线一致 |
+| 既有测试 | `flutter test --no-pub test/pages test/utils -r expanded`：**27 passed / 2 failed**，耗时约 1 s | 输出 `00:01 +27 -2: Some tests failed.` |
+| 既有失败 | `test/utils/accounts/deleted_account_test.dart` 的 `late account changes cannot recreate a deleted account`、`delete tombstone is active before asynchronous deletion completes`；根因仍是 `GStorage.setting` 未初始化（`LateInitializationError`） | 与第二轮基线完全一致 |
+| OpenSpec | `openspec validate add-multi-source-danmaku --type change --strict --no-interactive` → `Change 'add-multi-source-danmaku' is valid`，exit 0 | 2026-12-02 复跑 |
+
+**0.1 结论**：工具链、平台、依赖、分析/格式/测试基线均可复现；B2 已解除。0.1 具备勾选条件。标准测试仍使用 `--no-pub`，原因是依赖已解析且 `pub get` 会把 `pubspec.lock` 改写为镜像 URL；这不再是 native assets hook 规避。
+
+### 12.3 0.2 移动 gRPC 复跑
+
+命令：`python D:\tmp\grpcprobe\run_verify.py`（只读外部请求，未改仓库）。
+
+| 场景 | CID / 时长 | 分段结果 |
+|---|---|---|
+| UGC 短视频 | `137649199` / 213 s | seg1 `status 0`，**10 713 条**，1 212 813 B，1 975 ms；seg2 `status 2`，`-304`，0 B |
+| UGC 长视频 | `43931927568` / 4 239 s（12 段） | seg1=5 条（758 B）、seg5=1 条（319 B）、**seg11=0 条**（202 B）、seg12=3 条（523 B）均 `status 0`；seg13 `-304` |
+| PGC 分集 | `326840841` / 1 436 s（4 段） | seg1=**16 875 条 / 1 719 673 B**；seg4=**17 266 条 / 1 809 399 B**；seg5 `-304` |
+| 不存在的 CID | `999999999999` | seg1 `status 0`，**0 条**，5 B |
+| 非法 CID | `0` | seg1 `status 2`，`-400`，0 B |
+| 10 并发同段 | `43931927568` seg1 | 10/10 `status 0`，总耗时 128 ms，最大 126 ms |
+
+结论与 §3.2 一致，并保留了上一轮的约束：
+1. 分段数 = `ceil(duration / 360)`，最少 1 段；越界是 `-304`，不是空成功；**不得多请求一段，也不得“探测到空分段为止”**。
+2. 失效 CID 与零弹幕在 gRPC 层不可区分（均为 `status 0` + 0 条）；来源有效性只能由 `videoIntro` 判定。
+3. 单段 1.2～1.8 MB 远超 256 KB，`isolate: true` 的解析是常态。
+4. 弹幕池会变化：短视频 seg1 本轮 10 713 条，上一轮 10 712 条；压力基线按“万级 / 1.8 MB 单段、单集约 6.6 万条 / 7 MB / 4 段”的量级表述。
+5. `-412` 风控形态本轮仍未复现，保持未验证。
+
+### 12.4 0.2 CancelToken 与重试拦截器复跑
+
+临时探针：`test/_probe_tmp/cancel_probe_test.dart`（已删除，副本 `D:\tmp\danmaku_probe_20261202\cancel_probe_test.dart`）。
+
+命令：`flutter test --no-pub test/_probe_tmp/cancel_probe_test.dart -r expanded`
+
+结果：`+4: All tests passed!`
+
+| 用例 | 断言与结果 |
+|---|---|
+| `retryable connection error is attempted 1 + count times` | 本地 socket 接受后立即断开；1 次初始 + 2 次重试共 **3 次**连接；总耗时 ≥150 ms，证明 200 ms 退避生效 |
+| `cancel while request is in flight is not retried` | 请求挂起时 50 ms 后取消；服务端只收到 **1 次**请求；`DioException.type = cancel`；耗时 <150 ms |
+| `cancel during retry backoff does not start another request` | 首次连接失败后 50 ms 取消；退避期间取消，服务端仍只收到 **1 次**请求；最终错误为 `cancel`，未变成可重试错误 |
+| `cancel maps to a user-visible message at value level` | `AccountManager.dioError(.cancel)` 返回值包含“取消” |
+
+源码链路（HEAD 未变）：
+- `GrpcReq.request()` 当前签名只有 `isolate`，没有 `CancelToken`（`grpc_req.dart:54-64`）；`Request.post/get/request` 均已接受 `CancelToken?` 并透传给 Dio（`http/init.dart:256-366`）。
+- `RetryInterceptor` 只对 `connectionError/connectionTimeout/sendTimeout/unknown` 重试，`cancel` 走 `default` 直接 `handler.next`，不会重试（`retry_interceptor.dart:18-79`）。
+- `Request.post` 捕获 `DioException` 后先调用 `AccountManager.toast(e)`，再返回 `Map` 形状的 `Response`（`http/init.dart:290-308`）；`toast` 的 `skipShow` 列表（`account_mgr.dart:163-181`）不包含 `DmSegMobile`。实际 URL 为 `https://app.bilibili.com/bilibili.community.service.dm.v1.DM/DmSegMobile`，所以**取消仍会弹 toast**。
+- `GrpcReq` 看到 `Map` 会返回 `Error(message)`（`grpc_req.dart:66-70`），因此取消与真实失败在返回值上同形；repository 必须先查 `cancelToken.isCancelled`，不能靠 `try/catch` 区分。
+
+**0.2 结论**：gRPC 分段、零弹幕、失效/非法 CID、并发与取消/重试行为均有第三轮运行时证据；0.2 具备勾选条件。任务 2.1 必须把“取消不重试但要检查 `isCancelled`”和“抑制取消 toast”写入实现与测试。
+
+### 12.5 0.3 运行时与源码复核
+
+临时探针：`test/_probe_tmp/expired_probe_test.dart`（已删除，副本 `D:\tmp\danmaku_probe_20261202\expired_probe_test.dart`）。
+
+命令：`flutter test --no-pub test/_probe_tmp/expired_probe_test.dart -r expanded`
+
+结果：`+1: All tests passed!`
+
+用例 `expired semantics for scroll/static/special and pause` 的断言全部成立：
+- 滚动弹幕 `expired = true` 后被移除；
+- 高级弹幕 `expired = true` 后被移除；
+- 顶部/底部静态弹幕 `expired = true` 后**仍保留**；
+- `clear()` 会清空三类集合；
+- `pause()` 后 ticker 停止，`expired` 不被处理，滚动/高级也都不移除；
+- `resume()` 后 ticker 恢复，`expired` 重新生效。
+
+源码对应（`canvas_danmaku-435063d0`，locked commit）：
+- 滚动移除条件含 `item.expired`（`danmaku_screen.dart:451-455`）；
+- 静态移除条件只有 `drawTick` 到期，**不含 `expired`**（`:457-460`）；
+- 高级移除条件含 `item.expired`（`:462-467`）；
+- `_pause()` 直接 `_ticker.stop()`（`:279-286`）；`_clear()` 清空三类（`:298-309`）；
+- `DanmakuController` 没有单条移除 API（`danmaku_controller.dart:6-30`）。
+
+这再次以运行时证据确认 **C1**：设计 §5 / 任务 3.4 的“遍历滚动、顶部/底部和特殊弹幕统一标记 `expired`”不成立；顶部/底部不响应，暂停时全部不响应。
+
+其余 0.3 项（HEAD 未变，仍为源码走查）：
+| 项 | 结论 | 证据 |
+|---|---|---|
+| 弹幕显示开关 | 只改 `AnimatedOpacity` 与监听早退，不重建 `_PlDanmakuState`，已加载数据不会重复下载 | `pages/danmaku/view.dart:95,177-182`；`pl_player/controller.dart:199` |
+| 全屏 | `didUpdateWidget` 只 `updateOption`，State/控制器保留 | `pages/danmaku/view.dart:69-80` |
+| 桌面 PiP | 只改窗口尺寸/`isDesktopPip`，结构不变 | `pages/video/view.dart` 相关分支 |
+| Android PiP + `pipNoDanmaku` | `danmuWidget` 置 `null` → `PlDanmaku` 卸载 → 退出 PiP 后 `initState` 重建并再次 `queryDanmaku`；**C6 仍成立** | `pages/video/view.dart:1234-1236` |
+| 过滤刷新入口 | 屏蔽页 `dispose()` 只给 `plPlayerController.filters` 赋值；`_dmSegMap` 全仓库 4 处引用均在 `pages/danmaku/controller.dart`，没有原生重建流程；**C2 仍成立** | `pages/danmaku_block/view.dart:44-49`；`pages/danmaku/controller.dart:29,34,89,103` |
+| 销毁后迟到响应 | `queryDanmaku` 先 `_requestedSeg.add` 再 `await`，无 disposed/generation 检查；`dispose()` 只清空 map；迟到 `handleDanmaku` 可向已销毁控制器写入；**C5 仍成立** | `pages/danmaku/controller.dart:42-54`、`:29-36` |
+| 全屏/PiP 真机 State 保留 | **未验证**；Windows 设备已可用，但 Android 设备未连接 | §12.2、§9 |
+
+**0.3 结论**：`expired`、显示开关、过滤刷新、迟到响应均有明确证据；但 C1 是运行时确认的设计冲突，C2/C6/C5 仍需按设计评审处理；PiP/全屏真机未验证。0.3 不具备勾选条件。
+
+### 12.6 0.4 场景验收表、默认值与回退条件
+
+- 两个 capability 矩阵见 §6.1（`multi-source-danmaku`，13 需求 / 30 场景）与 §6.2（`danmaku-part-alignment`，9 需求 / 20 场景），合计 **22 需求 / 50 场景**；第三轮未改状态，仍全部为“待实现”。
+- 设计第 14 节 11 条边界默认值见 §7，补充技术默认值见 §7 末尾；第三轮复核未发现需要修改的默认值。
+- 主用平台：**Android 主 + Windows 辅**（用户在第二轮确认）。第三轮 `flutter devices` 可枚举 Windows/Edge，但无 Android 设备；Android SDK 35.0.0 低于 Flutter 要求的 36。
+- 测试数据登记：
+  - UGC 短视频：`BV1GJ411x7h7` / `cid=137649199` / 213 s；
+  - UGC 长视频：`cid=43931927568` / 4 239 s（12 段，seg11 零弹幕）；
+  - PGC 分集：`cid=326840841` / 1 436 s（4 段，单段约 1.7 万条 / 1.8 MB）；
+  - 失效 CID：`999999999999`（gRPC 0 条，需由 `videoIntro` 判定）；
+  - 非法 CID：`0`（gRPC `-400`）；
+  - 多分 P 与 5000 条 × 2 来源：尚无固定素材，压力测试可用构造数据，真机再选可用长视频；
+  - 点赞/举报/撤回：只用 mock，不做真实写操作。
+- 回退条件（本阶段新增登记）：
+  1. 0.4 未获用户/独立评审确认前，**不开始任务 1**；本轮不进入生产代码。
+  2. 若发现 gRPC 分段语义、`-304` 边界或“零弹幕/失效 CID”判定与本文件冲突，停止并回到设计评审。
+  3. 若实现需要新增依赖、修改生成的 protobuf、或在无外部来源时改变原生弹幕路径，立即停止并重新评审。
+  4. 功能入口必须可移除；移除入口和新模块后，原生弹幕、`mergeDanmaku`、既有设置与用户数据不受影响。
+  5. 会话存储使用独立版本化键；删除该键即可回退，不需要迁移既有数据。
+  6. 主用平台无法实际执行真机验收时，只能标记“未验证”，不得用编译通过或 UI 可打开代替。
+- 待裁决的开放问题（不阻塞本轮文档整理，但阻塞 0.4 通过）：
+  - **C1**：顶部/底部不响应 `expired`、暂停时全部不响应。建议评审三选一：①只对滚动/高级用 `expired`，静态项等待自然到期并写入规格；②扩展依赖支持显式移除（违反“不新增依赖”，不推荐）；③接受暂停期不消失并写入规格。
+  - **C2**：任务 3.6 假设的“过滤变化 → 重建原生数据”流程不存在。建议把 3.6 收窄为“只本地重建外部桶”，原生零行为变化。
+  - **C6**：Android `pipNoDanmaku` 下 `PlDanmaku` 卸载重建，退出 PiP 后可能重复恢复/下载。建议明确“恢复与 `PlDanmaku` 生命周期绑定，PiP 重建不重复恢复”，或把多源控制器提升到不被 PiP 卸载的层级。
+  - **C5**：现有 `PlDanmakuController` 无 generation/disposed 保护；任务 3.5 必须自建门禁。
+  - **C4**：取消与真实失败同形且会弹 toast；任务 2.1/2.5 必须处理。
+- **0.4 状态**：矩阵、默认值、测试数据、平台和回退条件已登记；但 C1/C2/C6 尚未裁决，0.4 **不可勾选**，需用户或独立评审确认。
+
+### 12.7 门禁结论与勾选建议
+
+| 任务 | 第三轮建议 | 依据 |
+|---|---|---|
+| 0.1 | **可勾选** | §12.2：工具链/平台/依赖/分析/格式/既有测试/OpenSpec 均有复跑证据；B2 已解除；生产代码零改动 |
+| 0.2 | **可勾选** | §12.3：gRPC 短/长/PGC/零弹幕/失效/非法/并发均复跑；§12.4：取消/重试 4 例运行时通过；源码链路已固定 |
+| 0.3 | **不勾选** | §12.5：C1 运行时确认；C2/C6/C5 仍成立；PiP/全屏真机未验证 |
+| 0.4 | **评审确认后可勾选** | §12.6：矩阵/默认值/数据/平台/回退条件完备；但 C1/C2/C6 未裁决，任务 0.4 明确要求无阻塞性开放问题 |
+
+按执行手册 §6 的六个门禁问题：
+
+| 门禁问题 | 第三轮结论 | 证据 |
+|---|---|---|
+| 任意来源 CID 能否取得完整分段？ | **能**（短/长 UGC 与 PGC 实测；分段数 = ceil(dur/360)；越界 `-304`） | §12.3 |
+| 空弹幕能否识别为成功 0？ | **能**（seg11 / 失效 CID 均 `status 0` + 0 条） | §12.3 |
+| 取消是否有效？是否仍有结果失效保护？ | **有效**：不重试、`isCancelled` 可用、退避期间取消不发起新请求；**但会弹 toast**，且结果失效保护必须自建 | §12.4、§12.5 |
+| 外部 item 能否单独从当前屏幕移除？ | **部分能**：滚动/高级可；顶部/底部不能；暂停时全部不能 → **C1 阻塞** | §12.5 |
+| 弹幕开关与 PiP 是否带来重复控制器/重复恢复？ | 开关**不会**；Android `pipNoDanmaku` **会卸载重建** → **C6 需裁决** | §12.5 |
+| 主用平台与素材能否实际执行？ | 平台已登记；Windows 设备可用；**Android 未连接、SDK 35<36**；真机验收暂不可执行 | §12.2、§12.6 |
+
+> 2026-12-02 §14 补探针通过后：外部 item 定向移除在运行/暂停均验证通过，C1 机制阻塞解除；见 §14.5。
+
+**总体门禁结论：0.1 / 0.2 通过；0.3 / 0.4 未通过。** 按任务 0.4 的字面要求，C1/C2/C6 未获用户或独立评审确认前，**不得开始任务 1**。本轮未修改 `tasks.md`，仅给出上述勾选建议。
+
+> 2026-12-02 补探针通过后，0.3/0.4 的建议已更新为“可勾选”；见 §14.6。§12.7 保留第三轮结论。
+
+### 12.8 本轮未验证项（保留，不得当作通过）
+
+1. Android 真机上的 UGC/PGC 播放、全屏、PiP、退出 PiP 后 State 是否保留、是否重复恢复/下载。
+2. `-412` 风控形态、`DmSegMobileReply.state == 1`（UP 主关闭弹幕）样本。
+3. 取消是否真正中断 HTTP/2 流；`compute()` 已启动后取消的 isolate 行为（本轮只验证“不重试、立即返回”）。
+4. `expired` 置位后滚动/高级弹幕在真机上的实际消失时延（测试环境为帧驱动）。
+5. 关键词搜索在应用内的真实可用性、PGC 目标侧 `videoIntro` 适用性（任务 2.2）。
+6. Android SDK 36 升级；`flutter doctor` 的 `maven.google.com` 网络超时。
+7. 不带 `--no-pub` 的 `flutter test`（会触发 `pub get` 并可能改写 `pubspec.lock`，本轮未执行）；基线使用已解析依赖。
+8. `expired` 对顶部/底部/暂停场景的替代方案（C1 裁决前不存在实现验证）—— **2026-12-02 已由 §14 定向移除补探针验证，解除**。
+
+---
+
+## 13. 第四轮独立复核与设计裁决（2026-12-02）
+
+### 13.1 复核范围
+
+本轮核对模型返回报告、`verification.md` §12、临时探针源码、`canvas_danmaku` 锁定源码以及 PiliPlus 的弹幕/播放器生命周期代码；**未重跑模型已经执行的测试**，不新增生产代码。§12 及更早内容保留为历史。
+
+### 13.2 任务勾选决定
+
+- **0.1 接受并勾选**：工具链、基线、既有失败和持久验证记录完整；既有 2 项失败不被计为本变更回归。
+- **0.2 接受并勾选**：gRPC 与取消/重试证据足以约束实现；真实错误分类、toast 抑制及末段边界转入任务 2。
+- **0.3 暂不勾选**：原 `expired` 方案已证伪，设计第 5 节的定向移除适配器仍需一次运行时探针。
+- **0.4 暂不勾选**：C2/C4/C5/C6/C7 已有裁决，但 C1 替代方案尚未获得运行时证据。
+
+> 2026-12-02 补探针通过后：0.3/0.4 已具备勾选建议，见 §14.6；§13.2 保留当时结论。
+
+### 13.3 裁决结果
+
+| 编号 | 裁决 | 后续归属 |
+|---|---|---|
+| C1 | 不放宽当前屏幕移除需求，不先接受静态/暂停残留。先验证直接操作三类公开可变集合、释放目标 item，并以未修改 option 触发既有重绘的适配器；探针失败则继续设计评审 | 0.3 补探针，3.4 实现 |
+| C2 | 首版不新增原生规则变化后的自动重建流程；外部在加载/显式本地重建时应用最新规则，已加载数据保持与原生一致的入库时过滤语义 | design §14、任务 3.6 |
+| C4 | 取消不得重试或弹取消 toast，真实错误提示不得被一并屏蔽；repository 必须识别普通 Error 包装下的取消 | 任务 2.1/2.5 |
+| C5 | 外部继续使用 generation/revision/CID；原生异步查询也补 disposed/目标有效性检查 | 任务 3.5 |
+| C6 | 多源控制器提升到 `VideoDetailController` 持有，`PlDanmaku` 只附着/分离；Android PiP 卸载不得销毁外部数据或重启恢复，原生维持既有行为 | design §1、任务 3.5 |
+| C7 | 有效来源仅最后计算分段 `-304` 可视为空末段；中间段仍失败，不额外探测下一段 | design §7、任务 2.4 |
+
+另依据真实单段 10,000～17,000 条样本，转换/过滤必须在**段内**也有界分批让出事件循环；任务 3.2 和 7.3 已增加大分段验证。
+
+### 13.4 平台门禁解释
+
+Windows 可用于当前开发与自动化验证。Android 设备未连接、SDK 36 未升级属于**最终完成门禁**，不再阻塞任务 1～6 的纯技术开发，但任务 7.2 未完成前不得宣布整个功能完成。所有 Android/PiP 真机项继续保留“未验证”。
+
+### 13.5 唯一下一轮补验范围
+
+仍由核心模型执行，**只允许临时探针与 `verification.md` 更新，不开始任务 1，不修改生产代码**：
+
+1. 构造带不同 `sourceId` 的两个外部来源和原生对照，覆盖滚动、顶部、底部、高级弹幕。
+2. 分别在运行和暂停状态，直接移除一个来源的匹配 item；滚动/特殊从列表移除，静态对应轨道置空，并释放被移除 item 的图像。
+3. 使用未修改的当前 option 调用一次 `updateOption`，验证目标来源立即从画面和集合消失，其他来源及原生保留，option 和 running 状态不变。
+4. 验证没有全量 `clear()`、没有恢复/暂停播放器、没有残留已移除 item 的图像引用；后续 ticker 恢复不得重新出现已移除项。
+5. 将测试代码、命令和结果写入 `verification.md` §13 或新增 §14，清理临时文件。
+6. 探针通过才可建议勾选 0.3/0.4 并开始任务 1.1～2.5；失败则保持门禁，不得自行改成自然到期或放宽规格。
+
+> 2026-12-02 补探针结果：**通过**。测试文件、命令、完整输出与断言见 §14；据此可建议勾选 0.3/0.4（真机项仍按 7.2 保留“未验证”）。
+
+---
+
+## 14. 定向移除补探针（2026-12-02）
+
+### 14.1 范围与文件
+
+- 本轮仍只执行 0.3 的补充技术验证：**未开始任务 1，未修改任何生产代码**，未新增依赖，未修改 protobuf。
+- 临时探针：`test/_probe_tmp/directed_removal_probe_test.dart`；运行后已删除，副本保存在 `D:\tmp\danmaku_probe_20261202\directed_removal_probe_test.dart`。
+- 工具链：Flutter 3.47.9 / Dart 3.13.7，平台 Windows desktop；`canvas_danmaku` 仍为锁定 commit `435063d0`。
+- 环境补充：用户提供代理 `http://192.168.101.28:7890`，用于后续 Android SDK 36 / `maven.google.com` 网络问题；本轮只做 widget 探针，未执行 SDK 升级或网络下载。
+- 首次编译失败：探针把 `DanmakuContentItem` 当作 `const` 构造使用，但该构造函数不是 `const`；修正临时探针后通过。该失败只属于临时验证代码，未影响生产代码。
+- 命令：
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/_probe_tmp/directed_removal_probe_test.dart -r expanded
+```
+
+### 14.2 探针构造
+
+- 原生对照：`extra == null`，无 `sourceId`。
+- 外部来源 A：`sourceId = BV1A:111`，`sourceCid = 111`，`sourceTitle = source A`。
+- 外部来源 B：`sourceId = BV1B:222`，`sourceCid = 222`，`sourceTitle = source B`。
+- 每个来源都覆盖滚动、顶部、底部、高级弹幕，共 12 个 item；用 `DanmakuContentItem.extra` 承载来源身份，对应生产中的 `VideoDanmaku.sourceId/sourceCid/sourceTitle`。
+- 颜色：原生纯红 `#FF0000`、来源 A 纯绿 `#00FF00`、来源 B 纯蓝 `#0000FF`；用 `RepaintBoundary.toImage` + `rawRgba` 逐像素统计，验证“画面”而不只是集合。
+- 画布 640 × 900，`DanmakuOption(fontSize: 20, lineHeight: 1.6, duration: 10, staticDuration: 10, safeArea: false)`；添加后先 pump 50×20 ms，让滚动弹幕进入可见区。
+- 暂停用例先调用 `controller.pause()`，确认 `controller.running == false` 后再执行移除；运行用例确认 `controller.running == true`。
+- 高级弹幕放在 y=0.45 / 0.55 / 0.65 的不同位置，避免与静态轨道重叠。
+
+### 14.3 探针内的移除适配器（模拟，不是生产实现）
+
+> 该逻辑仅存在于临时探针，用于验证设计 §5 的可行机制；生产实现仍属任务 3.4。
+
+1. 滚动：遍历 `controller.scrollDanmaku`，收集 `sourceId` 匹配的 item 并从对应轨道列表移除。
+2. 静态：遍历 `controller.staticDanmaku`，把匹配 item 所在轨道位置置 `null`，其他轨道保持原 item 引用。
+3. 高级：从 `controller.specialDanmaku` 移除匹配 item。
+4. 对每个被移除 item：确认移除前 `image != null`，调用 `item.dispose()`，确认 `image == null`。
+5. 以“移除前捕获的当前 option 对象”调用一次 `controller.updateOption(optionBefore)`；不构造新 option，不改任何显示字段。
+6. 移除流程不调用 `clear()`、`pause()` 或 `resume()`；暂停/恢复只由测试在验证前后执行。
+
+### 14.4 完整输出
+
+```text
+00:00 +0: loading D:/work/PiliPlus/test/_probe_tmp/directed_removal_probe_test.dart
+00:00 +0: directed removal while running
+[running] before: native=8925 a=8925 b=8925 items=12
+[running] removed types: scroll, top, bottom, special
+[running] after removal: native=8925 a=0 b=8925 items=8
+[running] after ticker restore: native=10385 a=0 b=10385 items=8
+00:00 +1: directed removal while paused
+[paused] before: native=8925 a=8925 b=8925 items=12
+[paused] removed types: scroll, top, bottom, special
+[paused] after removal: native=8925 a=0 b=8925 items=8
+[paused] after ticker restore: native=10345 a=0 b=10345 items=8
+00:00 +2: All tests passed!
+```
+
+### 14.5 断言结果
+
+| 要求 | 探针证据 | 结果 |
+|---|---|---|
+| 构造原生对照 + 两个不同 `sourceId` 来源 | 12 item，native/source A/source B 各 4 类；before 像素 native=8925、a=8925、b=8925 | 通过 |
+| 覆盖滚动/顶部/底部/高级 | `removed types: scroll, top, bottom, special` | 通过 |
+| 运行状态移除目标来源 | `running` 用例：before a=8925，after a=0；running 前后均为 true | 通过 |
+| 暂停状态移除目标来源 | `paused` 用例：before a=8925，after a=0；running 前后均为 false | 通过 |
+| 滚动/特殊从对应列表移除 | 移除后 `_countOrigin(sourceA) == 0`，`_totalItems == 8` | 通过 |
+| 静态对应轨道置空 | 逐 index 校验：来源 A 的 top/bottom 轨道为 `null`；其他轨道与原 item `identical` | 通过 |
+| 释放被移除 item 图像 | 移除前 `image != null`；`dispose()` 后 `image == null`；保留 item 的 image 均非空 | 通过 |
+| 未修改 option 触发一次既有重绘 | `identical(controller.option, optionBefore) == true`；一次 `updateOption(optionBefore)` 后目标来源像素立即为 0 | 通过 |
+| 目标来源立即消失，其他来源/原生保留 | 画面 after：a=0，native=8925，b=8925；集合：A=0、B=4、native=4 | 通过 |
+| option 与 running 不变 | 运行：true→true；暂停：false→false；option 对象 identity 不变 | 通过 |
+| 没有全量 clear | item 总数 12→8；native 4 + source B 4 保留 | 通过 |
+| 没有暂停/恢复播放器 | 移除与 updateOption 期间 `running` 不变；探针未在适配器内调用 pause/resume | 通过 |
+| 恢复 ticker 后不重新出现 | 运行态继续 pump 50 帧、暂停态 `resume()` 后 pump 50 帧：a 仍为 0，items 仍为 8；native/b 仍在画面 | 通过 |
+
+### 14.6 结论与勾选建议
+
+- 设计 §5 的“直接操作公开集合 + 释放 item + 以未修改 option 触发既有重绘”机制已在 Windows widget 环境中通过运行/暂停两套探针；C1 的替代方案首次获得运行时证据，不再依赖 `expired`、自然到期或暂停残留。
+- **0.3**：建议可勾选。定向移除适配器已补验；显示开关/全屏/过滤刷新/迟到响应沿用 §12.5 的源码证据；Android 真机/PiP 仍按任务 0.3 与 7.2 标“未验证”，未写成已通过。
+- **0.4**：建议可勾选。两个 capability 矩阵、设计第 14 节默认值、测试数据、主用平台和回退条件已在 §12.6 登记；本轮补探针关闭了 C1 的唯一运行时缺口。按 §13.4，Android SDK/设备问题仍属最终完成门禁，不阻塞任务 1～6 的纯技术开发。
+- **任务 1.1～2.5**：在 0.3/0.4 获得用户或独立评审确认后可开始；本文件与探针不代替生产实现，任务 3.4 仍需把该机制落到真实 `VideoDanmaku.sourceId`、真实来源桶和正式播放侧测试。
+- 本轮未修改 `tasks.md`，未修改生产代码；临时探针已清理，副本仅用于复核。
+
+---
+
+## 15. 第五轮独立复核：补探针验收（2026-12-02）
+
+### 15.1 核验方式
+
+核对模型报告、临时探针源码（`D:\tmp\danmaku_probe_20261202\directed_removal_probe_test.dart`）、`verification.md` §14、锁定的 `canvas_danmaku` 源码和 `test/_probe_tmp` 清理状态。未重跑测试，未修改生产代码。
+
+### 15.2 探针可信度判断
+
+- 探针通过 `DanmakuContentItem.extra.sourceId` 识别来源，与生产中 `VideoDanmaku.sourceId` 的承载方式一致，不是独立假造的数据通道。
+- 原生、来源 A、来源 B 均覆盖滚动、顶部、底部、高级四类，共 12 个 item；颜色区分后用 `RepaintBoundary.toImage` + `rawRgba` 逐像素验证，证明的是实际画面而非仅集合长度。
+- 运行态与暂停态分别执行；移除前后 `controller.running` 一致，`option` 对象 identity 不变，证明未暂停、未恢复、未改显示配置。
+- 被移除 item 的 `image` 在移除前非空、`dispose()` 后为空，保留 item 图像仍非空，说明释放范围正确。
+- 静态轨道逐 index 校验：目标轨道为 `null`，其他轨道与移除前 `identical`，没有误伤其他来源或原生。
+- 恢复 ticker 后继续 pump 50 帧，来源 A 像素仍为 0、item 总数仍为 8，排除“只是暂时不可见但会重新出现”。
+- 源码核对确认 `updateOption` 在 option 未改变显示字段时走 `_notifier.refresh()` + `_staticDanmakuItems.refresh()`，探针观察到的立即消失与该路径一致。
+
+结论：**C1 的机制缺口已关闭，探针证据可接受。**这是 Windows widget 级机制验证，不等同于生产实现或 Android 真机通过。
+
+### 15.3 本轮发现并修正的规划缺陷
+
+- 原任务 3.4 使用 `VideoDanmaku.sourceId`，而该字段原计划在任务 6.3 才添加，核心阶段会缺少依赖。
+- 已将字段引入移到任务 3.2（默认 null，原生路径不变），任务 6.3 改为只消费和传递，设计与任务顺序现已自洽。
+- 已在 design §5 增加实现约束：重绘必须使用当前未修改的 option，不得构造改过显示字段的 option，也不得落入 `lineHeight` 变化等提前返回分支。
+
+### 15.4 任务勾选与门禁
+
+| 任务 | 结论 | 依据 |
+|---|---|---|
+| 0.1 | 已勾选 | §12.2、§13.2 |
+| 0.2 | 已勾选 | §12.3、§12.4、§13.2 |
+| 0.3 | **本轮勾选** | §14 定向移除补探针通过；显示开关/全屏/过滤/迟到响应有源码证据；真机项留待 7.2 |
+| 0.4 | **本轮勾选** | 22 需求 / 50 场景矩阵、默认值、平台和回退条件已登记；C1 已关闭，无其他阻塞性开放问题 |
+
+**门禁结论：0 号阶段完成，允许开始任务 1.1～2.5。**
+
+### 15.5 仍保留的限制
+
+1. Android 真机、全屏、PiP、SDK 36 未验证，属任务 7.2 的最终完成门禁。
+2. 探针为机制验证；任务 3.4 必须在真实来源桶、真实 `VideoDanmaku` 字段和正式播放侧测试中重新证明。
+3. 生产适配器还需处理“同一轨道短时间内多次移除/新增”“外部来源被移除时其 item 尚未完成首次绘制”等探针未覆盖的时序，纳入 3.4 测试。
+4. `-412` 风控、`state == 1`、HTTP/2 流中断和 isolate 已启动后取消仍属未验证项，按任务 2.5/7.3 处理。
+5. 探针的“原生对照”使用 `extra == null`，而生产中原生弹幕的 `extra` 是 `VideoDanmaku`（`sourceId` 为 null）。定向移除仍按 `sourceId` 匹配，不受影响；但任务 3.4 必须用真实 `VideoDanmaku` 同时覆盖原生与外部来源，不能照搬探针的 null 原生替身。
+
+---
+
+## 16. 任务 1.1～2.5 实现与测试（2026-12-02）
+
+### 16.1 范围与文件
+
+本轮只执行 tasks.md 的 **1.1～2.5**：
+
+- 未开始第 3 章及以后，未接 UI，未修改播放侧。
+- 未修改 `lib/pages/danmaku/**`、`lib/pages/video/view.dart`、`lib/pages/video/controller.dart`。
+- 未新增依赖，未修改 `pubspec.yaml` / `pubspec.lock`，未修改生成的 protobuf。
+- `tasks.md` 未修改，勾选建议见 §16.9。
+
+实际文件：
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/video/danmaku_merge/model.dart` | 新增 | 目标、来源配置、运行状态/进度、会话 JSON、CID 判重、偏移纯转换 |
+| `lib/pages/video/danmaku_merge/repository.dart` | 新增 | 输入解析、首批搜索、权威详情、分段并发/原子提交/取消/错误隔离 |
+| `lib/grpc/grpc_req.dart` | 修改 | 可选 `CancelToken`；取消路径不弹 toast，真实错误仍走既有 toast 路径 |
+| `lib/grpc/dm.dart` | 修改 | `dmSegMobile` 可选 `CancelToken` 并透传 |
+| `test/pages/video/danmaku_merge/model_test.dart` | 新增 | 1.1/1.2 单元测试 |
+| `test/pages/video/danmaku_merge/repository_test.dart` | 新增 | 2.1～2.5 repository 测试 |
+| `test/pages/video/danmaku_merge/grpc_cancel_test.dart` | 新增 | 2.1 GrpcReq 取消/toast 路径测试 |
+| `openspec/changes/add-multi-source-danmaku/verification.md` | 更新 | 本节及 C3 更正、勾选建议 |
+
+`git status --short` 只显示上述新目录/文件与既有 `?? .workbuddy/`、`?? openspec/`；`lib/grpc/*` 两个文件的 diff 仅包含可选取消参数与取消路径，没有无关改动。
+
+### 16.2 任务 1.1 / 1.2 证据
+
+命令：
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/model_test.dart -r expanded
+```
+
+结果：`+14: All tests passed!`
+
+覆盖：
+
+- 1.1：同 CID 不同 BV 替换、同 BV 不同 CID 独立、当前目标 CID 拒绝、缺 CID/BV 拒绝、来源 JSON 必要字段与 `sourceId` 一致性、会话 JSON 版本/目标 CID/sources 校验、坏来源跳过、同 CID 会话去重、运行状态/正文不持久化。
+- 1.2：提前/推迟转 signed `offsetMs`、零偏移、99/100/101 ms 精确保留与 100 ms 桶边界、连续改偏移不累加、负时间返回 `null` 不钳到零、目标时长未知/已知、时长后到仅本地重算且原始 progress 不变。
+
+### 16.3 任务 2.1 证据
+
+代码：
+
+- `GrpcReq.request(..., {bool isolate = false, CancelToken? cancelToken})`。
+- `cancelToken == null` 时仍走原 `Request().post` 路径；`DmGrpc.dmSegMobile` 不传 token 的既有调用（`lib/services/download/download_service.dart:351,359`、`lib/pages/danmaku/controller.dart:46`）未改动。
+- 传 token 时使用 `Request.dio.post(..., cancelToken: token)`；捕获 `DioException` 后：
+  - `token.isCancelled || e.type == DioExceptionType.cancel`：不调用 `AccountManager.toast`；
+  - 真实错误：仍调用 `AccountManager.toast(e)`；
+  - 两者都返回 `Error(await AccountManager.dioError(e))`，repository 用 token 判定取消。
+
+测试：
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/grpc_cancel_test.dart -r expanded
+```
+
+结果：`+2: All tests passed!`
+
+- `cancel is not retried and does not enter the toast path`：fake Dio interceptor 记录请求次数；取消后 `requestCount == 1`，`ApiInterceptor` 日志为空，`isCancelled == true`。
+- `real error still enters the toast path`：500/badResponse 仅请求 1 次，`ApiInterceptor` 日志非空；SmartDialog 未初始化产生的异步错误由测试 zone 捕获，避免污染测试，但通过条件是 `ApiInterceptor` 日志，而不是该环境错误。
+
+Repository 取消测试：
+
+- `cancel before first segment starts no request`：token 预取消，批量 2 个来源均为 cancelled，segment 请求数 0。
+- `cancel mid-load stops unstarted segments and is not retried`：`maxConcurrentSegments=1`，取消后只请求 segment 1，未请求后续段。
+
+### 16.4 任务 2.2 / 2.3 证据
+
+命令：
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/repository_test.dart -r expanded
+```
+
+结果：`+29: All tests passed!`（含 2.1 的 2 个、2.2 的 7 个、2.3 的 3 个、2.4 的 12 个、2.5 的 5 个）。
+
+2.2 覆盖：
+
+- 完整 BV 链接 -> `videoIntro` 权威分 P；不下载正文；
+- av -> `IdUtils.av2bv` 后取详情；
+- 关键词只请求 page=1，返回纯数据，不导航；
+- 缺 CID / 失效视频 -> `Error`，segment 请求数 0；
+- 分 P 无 duration 时回退视频总时长，并标记 `DurationOrigin.video`；
+- 无效 BV 不调用 `videoIntro`；
+- 展开多 P 后只加载选中的 P3 CID，未选 P 请求数 0（首版不含分页/排序）。
+
+2.3 覆盖：
+
+- `segmentCountForDuration`：1/360/361/2880/2881/0 -> 1/1/2/8/9/0。
+- 8 段来源实际请求 1..8，峰值 ≤3；无 segment 9。
+- 两个来源批量执行时请求顺序为 source1 全部完成后 source2，峰值 ≤3。
+
+### 16.5 任务 2.4 / 2.5 证据
+
+2.4 覆盖：
+
+- **提交所有权按评审意见修正**：repository 不再内部 `store.commit`，只返回 `SourceLoadOutcome`；宿主必须用 `SourceLoadStore.commitIf(snapshot, canCommit: ...)` 在 generation/revision/CID 校验后提交。
+- 新来源第 4 段失败：outcome 失败、snapshot null、不请求第 9 段；宿主对失败结果不提交。
+- 有效来源最后计算段 `Error('-304', code: -304)`：按空末段返回快照，loadedSegments=8、loadedCount=7、第 8 段为空、请求 1..8；宿主校验后提交。
+- 中间段 `-304`：失败，不返回快照、不探测第 9 段。
+- 零弹幕来源：ready、loadedCount=0；宿主校验后提交。
+- 已有来源刷新失败：宿主不提交，store 旧 snapshot 保持同一对象。
+- 刷新成功：加载期间旧 snapshot 保持；成功后宿主以 `commitIf` 原子替换。
+- 批量首来源失败、次来源成功：失败项不提交，成功项独立提交，旧数据不清空。
+- **同源并发/迟到结果**：`stale completion cannot replace a newer revision` 验证旧 revision 结果被 `canCommit=false` 丢弃；`late completion after removal does not resurrect a source` 验证移除后迟到的 ready 不会写回。
+- **同 CID 换 BV**：store commit 清除同 CID 的旧 `sourceId` 键，`byCid()` 返回新快照；未保留旧键。
+- **末段 -304 门禁**：`validated=false` 的末段 `-304` 仍失败；只有 `Error.code == -304` 才视为空，纯字符串 `-304`（code null）不再误判。
+
+2.5 覆盖：
+
+- 无有效时长：明确失败，segment 请求 0；
+- 缺 CID：明确失败，请求 0；
+- 网络 `Error`、fetcher 抛 `FormatException`、`segmentProcessor` 抛 `StateError`：均转为失败，不返回快照；
+- 单段错误：repository 只请求一次，不自行重试；
+- 批量预取消：未开始来源不启动任何 segment。
+
+`segmentProcessor` 是当前阶段的测试/后续转换过滤接入点；生产默认 null，原始 `DanmakuElem` 不被改写。
+
+### 16.6 重要更正：gRPC `-304` / `-400` 的 details-bin
+
+2026-12-02 只读探针：
+
+```powershell
+python D:\tmp\grpcprobe\probe.py 43931927568 13
+python D:\tmp\grpcprobe\probe.py 0 1
+```
+
+`-304` 响应实际包含：
+
+```text
+grpc-status: 2
+grpc-message: -304
+bili-status-code: -304
+grpc-status-details-bin: CAISBC0zMDQaRA...
+```
+
+解码后外层 `Status.code=2/message=-304`，内层 `bilibili.rpc.Status` 的 code 为 `-304`；`-400` 同样带 details-bin。`GrpcReq._handleResponse` 会解析 details，因此仓库能拿到 `Error.code == -304`，任务 2.4 的末段判断有真实依据。
+
+这更正了 §8 C3 中“`-304`/`-400` 不带 details-bin、`Error.code` 恒为 null”的旧记录；旧记录保留，不删除。
+
+### 16.7 全量验证
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages test/utils -r expanded
+```
+
+结果：`+72 -2: Some tests failed.`
+
+- 72 通过 = 基线 27 + 本轮 45；2 个既有失败仍是 `test/utils/accounts/deleted_account_test.dart` 的 `GStorage.setting` 未初始化，与本变更无关。
+- 本轮新增 45 例全部通过。
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat analyze --no-pub
+```
+
+结果：`38 issues found.`，0 error；与 0.1 基线 38 info 一致，本轮新增/修改文件无 analyze issue。
+
+```powershell
+& D:\dev\flutter\bin\cache\dart-sdk\bin\dart.exe format --output=none --set-exit-if-changed lib test
+```
+
+结果：`Changed lib\pages\video\introduction\pgc\controller.dart` 仅既有文件 1 个；`Formatted 1399 files (1 changed)`。本轮新增/修改文件经 `dart format` 后 0 changed。
+
+```powershell
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+```
+
+结果：`Change 'add-multi-source-danmaku' is valid`。
+
+### 16.8 未验证项与限制
+
+1. Repository 默认的 `VideoHttp.videoIntro` / `SearchHttp.searchByType` / `DmGrpc` 真实网络路径未在本轮测试中实跑；测试使用注入 fake，真实 API 可用性仍属任务 2.2/7.2。
+2. `-412` 风控、`DmSegMobileReply.state == 1`、HTTP/2 流中断、`compute()` 启动后取消仍未验证（承接 0.2/2.5/7.3）。
+3. Android 真机、全屏、PiP、SDK 36 仍未验证，按 §13.4/7.2 处理。
+4. `AccountManager.toast` 的真实 SmartDialog 显示未在单元测试中初始化；测试通过 `ApiInterceptor` 日志证明路径进入，未验证实际 UI toast 外观。
+5. `segmentProcessor` 是当前测试/接入点，生产转换、过滤、100ms 分桶仍属任务 3.x，本轮未实现。
+6. 关键词分页、排序、推荐、Web XML、持久化写入队列、自动恢复均不在本轮范围。
+7. 测试 harness 初始失败与修正：`grpc_cancel_test.dart` 曾因生成的 protobuf 与 dio 都导出 `Response` 而编译失败（用 `hide Response` 修正）；真实错误用例触发未初始化的 SmartDialog 抛出 `LateInitializationError`（用 `runZonedGuarded` 捕获，不改变生产逻辑）；取消用例曾因固定等待 5 ms 在串行全量测试中偶发取消早于拦截器（改为等待 `requestStarted` 后取消）。这些均为测试代码问题，生产实现未因它们改变。
+8. Repository 只验证 `SourceLoadStore.commitIf` 的 guard 行为；真实 generation/revision/CID 门禁由任务 3.5 接入，本轮未实现，不能在 3.5 之前把 store 当作最终提交层。
+
+### 16.9 勾选建议与门禁
+
+| 任务 | 建议 | 依据 |
+|---|---|---|
+| 1.1 | **建议勾选** | 模型/会话 JSON/CID 判重测试 8 例通过 |
+| 1.2 | **建议勾选** | 偏移纯转换 6 例通过，含 99/100/101ms、负时间、时长未知/已知、重复重算 |
+| 2.1 | **建议勾选** | CancelToken 可选透传、取消不重试/不弹 toast、真实错误仍 toast、repository 取消识别均有测试；既有调用未改 |
+| 2.2 | **建议勾选** | 链接/av/关键词/权威分 P/缺 CID/失效/时长回退/选择不下载正文均有测试 |
+| 2.3 | **建议勾选** | ceil 分段、8 段峰值 ≤3、批量顺序、未选 P 0 请求均有测试 |
+| 2.4 | **建议勾选（附提交门禁说明）** | 原子快照、失败保留旧版本、零弹幕 0、末段 -304、中间 -304、批量隔离、stale revision/移除后迟到结果、同 CID 换 BV 键清理、`validated=false`/无 code 的 -304 拒绝均有测试；repository 不自动提交，3.5 必须用 `SourceLoadStore.commitIf` 做 generation/revision/CID 门禁 |
+| 2.5 | **建议勾选** | 无时长/缺 CID/网络/解析/转换过滤/cancel/无重试均有测试 |
+
+**门禁结论：任务 1.1～2.5 的实现与测试门禁通过；无阻塞问题。** 其中 2.4 的提交门禁已按评审意见改为宿主责任，任务 3.5 必须使用 `SourceLoadStore.commitIf` 并接入真实 generation/revision/CID 校验。本轮未修改 `tasks.md`，由用户或独立评审确认后勾选并进入第 3 章。`0.1～0.4` 的既有证据与勾选保持不变；Android/PiP/真机项仍按 7.2 保留未验证。
+
+### 16.10 独立评审反馈与处理
+
+| 级别 | 问题 | 处理 | 证据 |
+|---|---|---|---|
+| 高 | repository 内部自动 `store.commit`，缺少 generation/revision 且提交前不复查取消；并发刷新/移除后迟到结果可覆盖或复活 | repository 改为只返回 `SourceLoadOutcome`；新增 `SourceLoadStore.commitIf(canCommit:)`；2.4 增加 stale revision 与移除后迟到测试 | `stale completion cannot replace a newer revision`、`late completion after removal does not resurrect a source` |
+| 中 | store 以 `sourceId` 为键，同 CID 换 BV 后旧键残留 | `commit` 先清除同 CID 的旧 `sourceId` 键；增加测试 | `same CID with a new BV replaces the stale store key` |
+| 中 | `SourcePartInfo.validated` 默认 true，末段 `-304` 门槛失效 | 默认改为 false；`_buildSourceVideo` 显式传 true；增加未验证来源末段 -304 失败测试 | `last -304 on an unvalidated part remains a failure` |
+| 低 | 真实错误 toast 抛错可能中断错误转换 | `AccountManager.toast` 包裹独立 try/catch，之后仍返回可识别 `Error` | `grpc_req.dart`；真实错误测试仍通过 |
+| 低 | `-304` 字符串兼容分支可能误判 | 仅接受 `Error.code == -304`；增加 code null 不视为空的测试 | `last -304 without an error code is not treated as empty` |
+| 低 | store 键/CID、`copyWith` 不能清空可选字段、时长上限等 | 本轮只修复影响 1.1～2.5 门禁的项；其余作为后续实现注意事项，不在本轮扩大范围 | — |
+
+评审未重跑测试且未读到测试文件，结论中“测试断言需下轮确认”的限制保留；本轮已实际运行并通过 45 个新增测试与全量相关测试。评审的 high/中问题已在本轮修复并有对应测试，未留到 3.5 作为未修复前置。
+
+---
+
+## 17. 任务 1.1～2.5 复跑复核与补测（2026-12-02，第二轮）
+
+### 17.1 本轮范围、工作区与取证方式
+
+范围与 §16 相同：只做 tasks.md 的 **1.1～2.5**。本轮未开始第 3 章、未接 UI、未修改 `lib/pages/danmaku/**`、`lib/pages/video/view.dart`、`lib/pages/video/controller.dart`、未改 `pubspec.yaml` / `pubspec.lock`、未改生成的 protobuf、未新增依赖。
+
+工作区现状（`git status --short`）：
+
+```text
+ M lib/grpc/dm.dart
+ M lib/grpc/grpc_req.dart
+?? .workbuddy/
+?? lib/pages/video/danmaku_merge/
+?? openspec/
+?? test/pages/video/
+```
+
+即 §16 的实现仍在工作区。**本轮没有重写实现**，而是逐文件复核该实现是否真的满足任务与规格，再重跑全部测试并补一个缺失用例；发现的问题与偏差全部写在 §17.5／§17.6，不做“上一轮说通过就算通过”的继承。
+
+环境变化（相对 §1.6）：本轮 `flutter test --no-pub` **直接可运行**，不再需要临时移开 `cnativeapi` 的 `hook` 目录。工具链仍为 Flutter 3.47.9 / Dart 3.13.7（`D:\dev\flutter`），Windows 桌面。§1.6 的临时规避方式本轮**未使用**，也未修改本机 pub cache。
+
+### 17.2 代码复核（逐任务对照）
+
+| 任务 | 复核位置 | 核对结论 |
+|---|---|---|
+| 1.1 | `model.dart`：`DanmakuTarget`（`key=cid`/`bvid`、`isValid`、`hasKnownDuration`）、`DanmakuSource`（`sourceId=bvid:cid`、`hasValidIdentity`）、`DanmakuLoadProgress`、`DanmakuTargetSession`、`DanmakuSourceCollection.upsert` | 以 CID 判重（跨 BV 替换、同 BV 不同 CID 独立）；`cid == target.cid` 返回 `rejectedTargetCid`；缺 CID／缺 BV 返回 `rejectedInvalid`；会话 JSON 强制 `version`/`targetCid`/`sources`，坏来源逐条跳过，运行状态与正文不入 JSON。符合任务 |
+| 1.2 | `OffsetInput`（advance→负、delay→正、负数抛 `ArgumentError`）、`DanmakuTimeline.resolveProgressMs/ bucketIndex / rebuildProgressMs`、`DanmakuSource.applyOffset` | 每次由原始 `progress` 重算，`applyOffset` 只写 `offsetMs` 不叠加旧值；`<0` 返回 `null`（不钳到 0）；`targetDurationMs` 为 null 或 0 视为未知，只排除负值；时长后到仅 `rebuildProgressMs` 本地重算，不触碰原始 progress。符合任务 |
+| 2.1 | `grpc_req.dart`：`cancelToken` 可选，`null` 分支与改动前逐行一致；`_handleResponse` 仅做等价抽取（`compute` 改为 `await`，async 展平后语义不变）；非空分支用 `Request.dio.post(..., cancelToken:)` | 既有 39 处 `GrpcReq.request`、3 处 `dmSegMobile` 调用点均未改动（`grep` 全仓确认），零行为变化；取消只跳过 `AccountManager.toast`，真实错误仍 toast 且返回可识别 `Error`；`Request()` 先初始化再取 `Request.dio`，拦截器链（`RetryInterceptor`）照旧生效。符合任务 |
+| 2.2 | `parseInput`（`IdUtils.matchAvorBv` → `DirectSourceInput` / `KeywordSourceInput`）、`searchFirstPage`（固定 page=1）、`resolveVideoByInput`/`resolveVideo`/`_buildSourceVideo`/`_resolveDuration` | 链接与 av 走 `av2bv` 后取权威详情；分 P 时长优先 `page.duration`，缺失回退 `data.duration` 并标 `DurationOrigin.video`，再缺失标 `missing`；无 `pages` 时回退 `data.cid`；缺 CID 返回 `Error('来源缺少 CID')`；未选分 P 不发正文请求。repository 无任何导航调用，符合“选择不导航、只首批结果” |
+| 2.3 | `segmentCountForDuration`（`(d+359)~/360`）、`loadSource` 滑动窗口、`loadBatch` 顺序 `await` | 分段数 = ceil(d/360)（`d<=0` 由 `hasValidDuration` 前置拒绝，不会进入加载）；窗口上限 `maxConcurrentSegments`，构造函数拒绝 >3；批量按入参顺序逐个等待，不并行来源。无“请求下一段探测结束”的逻辑 |
+| 2.4 | `loadSource` 的 `staging` 局部 Map、`isLastEmpty` 判定、`SourceLoadSnapshot`（`Map.unmodifiable` + `List.unmodifiable`）、`SourceLoadStore.commit/commitIf` | 暂存对象在全部必需段成功后一次性构造成不可变快照；任一必需段失败丢暂存、不返回快照；末段 `-304` 需同时满足 `segmentIndex == totalSegments && part.validated && code == -304`；零弹幕以 `ready/loadedCount=0` 返回；repository 不自行写入 store，原子替换由宿主 `commitIf` 完成 |
+| 2.5 | `hasValidIdentity`/`hasValidDuration` 前置失败、`_loadSegment` 的 try/catch、`schedule()` 的取消检查、`loadBatch` 的逐来源取消检查 | 无时长／缺 CID 明确失败且零请求；网络、解析（`FormatException`）、转换/过滤（`segmentProcessor` 抛错）均转为该来源失败，不影响其他来源；repository 自身不重试（依赖既有 Dio 有限重试策略）；取消后不再启动未开始分段 |
+
+### 17.3 本轮补测（唯一代码改动）
+
+复核发现 2.1／2.5 的取消用例只覆盖“预取消”和 `maxConcurrentSegments=1` 的串行场景，**没有覆盖默认窗口 3 段同时在飞时取消**，因此“峰值 3 + 取消后未开始分段不再启动 + 批量后续来源不再启动”这一组合此前无证据。已在 `test/pages/video/danmaku_merge/repository_test.dart` 的 2.5 组新增：
+
+- `cancel with three segments in flight stops unstarted segments and later sources`
+  - 8 段来源（`8*360s`）+ 1 段来源批量，`maxConcurrentSegments` 取默认 3，handler 全部阻塞在同一个 `Completer`；
+  - 先断言已发出的请求恰为 3 条、`peak <= 3`；
+  - `token.cancel()` 后等一个事件循环（让页面级 token 传到来源级 token），再放行在飞请求；
+  - 断言总请求仍为 3 条（`[1,2,3]`）、第 2 个来源零请求、两个 outcome 均 `cancelled`、首个 outcome `snapshot == null`。
+
+该用例是**新增测试**，未改动生产代码；上一轮 45 例全部保留。
+
+### 17.4 命令与真实结果（本轮实际运行）
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/model_test.dart -r compact
+# 00:08 +14: All tests passed!
+
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/repository_test.dart test/pages/video/danmaku_merge/grpc_cancel_test.dart -r compact
+# 00:12 +31: All tests passed!        (repository 29 + grpc_cancel 2)
+
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/repository_test.dart -r compact
+# 00:08 +30: All tests passed!        (补测后 repository 30)
+```
+
+| 测试文件 | 用例 | 结果 |
+|---|---|---|
+| `test/pages/video/danmaku_merge/model_test.dart` | 14（1.1×8、1.2×6） | 全部通过 |
+| `test/pages/video/danmaku_merge/repository_test.dart` | 30（2.1×2、2.2×7、2.3×3、2.4×12、2.5×6） | 全部通过 |
+| `test/pages/video/danmaku_merge/grpc_cancel_test.dart` | 2 | 全部通过 |
+| 合计 | **46** | 全部通过 |
+
+全量相关测试与静态门禁：
+
+```powershell
+& D:\dev\flutter\bin\flutter.bat test --no-pub test/pages test/utils -r compact
+# 00:12 +73 -2: Some tests failed.
+
+& D:\dev\flutter\bin\flutter.bat analyze --no-pub
+# 38 issues found.  (0 error)
+
+& D:\dev\flutter\bin\cache\dart-sdk\bin\dart.exe format --output=none --set-exit-if-changed <7 个本轮相关文件>
+# Formatted 7 files (0 changed)
+
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+# Change 'add-multi-source-danmaku' is valid
+```
+
+- `+73 -2`：73 = 基线 27 + 本轮新增 46；`-2` 仍为 `test/utils/accounts/deleted_account_test.dart` 的 `GStorage.setting` 未初始化，属 §1.5 既有失败，不计入本变更回归。
+- `38 issues`：与 §1.4 基线逐项一致，`lib/pages/video/danmaku_merge/**`、`lib/grpc/grpc_req.dart`、`lib/grpc/dm.dart` 无任何 analyze 输出（单独 `grep` 复核为空）。
+- 全量格式检查的既有漂移仍在 `lib/pages/video/introduction/pgc/controller.dart`（非本变更引入，本轮未触碰）。
+
+### 17.5 本轮失败与取证修正（保留，不删除）
+
+1. 本轮**无新增测试失败**，也没有为通过测试修改生产代码。
+2. 取证方式修正：首次全量运行时用管道 `grep` 截取汇总，只抓到中间态 `+52 -1`，会造成“用例数变少”的误读；随后改为取输出末 3 行，得到完整汇总 `+72 -2`（补测前）/`+73 -2`（补测后）。记录此事以免后续把中间态当结论。
+3. §16.8 列出的历史 harness 失败（protobuf 与 dio 的 `Response` 冲突、未初始化 SmartDialog、固定 5 ms 等待导致取消早于拦截器）仍然保留，本轮未复现。
+
+### 17.6 与设计／规格的偏差登记（非本轮新增，必须由后续任务闭合）
+
+| 偏差 | 说明 | 归属 |
+|---|---|---|
+| 提交门禁在宿主，不在 repository | design §7 要求“每段完成后检查目标代次和来源修订号”，实现把提交收敛为 `SourceLoadOutcome` + `SourceLoadStore.commitIf(canCommit:)`，repository 不持有 generation/revision。§16.10 已按评审意见确定该形态 | 任务 3.5 必须用真实 `generation`/来源 `revision`/目标 CID 三重门禁调用 `commitIf`，未接入前 store 不得视为最终提交层 |
+| `DanmakuSource.copyWith` 无法把可选字段置空 | `copyWith(author: null)` 会保留旧值，需要清空来源标题/封面的路径用不了 | 1.x 门禁不依赖该行为；在 3.x／6.x 真正需要时补齐，本轮不扩大改动 |
+| `segmentProcessor` 仅为接入缝 | 生产默认 null，原始 `DanmakuElem` 不被改写；克隆、偏移、过滤、100ms 分桶均未实现 | 任务 3.2（含段内分批让出） |
+| 关键词搜索固定 page=1 | 无分页、排序、推荐 | 与 design §14 一致，第一版验收项 |
+
+未发现“规格/设计与真实代码冲突到必须停止”的情况：`-304` 判定依据（`Error.code`，来自 details-bin）已于 §16.6 用真实响应更正并复核，任务 2.4 的末段规则有真实依据。
+
+### 17.7 本轮未验证项（保留，不得当作通过）
+
+1. `VideoHttp.videoIntro`、`SearchHttp.searchByType`、`DmGrpc.dmSegMobile` 的**真实网络路径**未实跑，测试全部注入 fake；真实接口可用性属 2.2／7.2。
+2. “选择结果不导航”只有结构性证据（repository 不含导航代码、`searchFirstPage` 只回数据），无 widget 级断言；UI 级证据属 4.2。
+3. `-412` 风控、`DmSegMobileReply.state == 1`、HTTP/2 流中断、`compute()` 启动后取消仍属未验证（承接 0.2／2.5／7.3）。
+4. Android 真机、全屏、PiP、SDK 36 未验证（§13.4、7.2 最终完成门禁）。
+5. `AccountManager.toast` 的真实 SmartDialog 外观未验证；测试只证明“进入/不进入 toast 路径”。
+6. 会话持久化写入队列、自动恢复、LRU 20 不在本轮范围（6.1／6.2）。
+7. `dart format` 全量仍有 1 处既有漂移文件，未在本轮修复。
+
+### 17.8 勾选建议与门禁结论
+
+| 任务 | 建议 | 代码证据 | 测试证据 |
+|---|---|---|---|
+| 1.1 | **建议勾选** | `model.dart` 目标/来源/进度/会话/CID 判重 | `model_test.dart` 8 例 |
+| 1.2 | **建议勾选** | `OffsetInput` + `DanmakuTimeline` 纯转换 | `model_test.dart` 6 例（99/100/101 ms、负时间、时长未知/已知、重复重算） |
+| 2.1 | **建议勾选** | `grpc_req.dart` / `dm.dart` 可选 `CancelToken`，既有调用零改动 | `grpc_cancel_test.dart` 2 例 + `repository_test.dart` 取消识别 2 例 |
+| 2.2 | **建议勾选** | `repository.dart` 解析/搜索/详情/时长回退 | `repository_test.dart` 7 例 |
+| 2.3 | **建议勾选** | `segmentCountForDuration` + 滑动窗口 + 顺序批量 | `repository_test.dart` 3 例（8 段峰值 ≤3、批量顺序、未选 P 零请求） |
+| 2.4 | **建议勾选（附 3.5 提交门禁说明）** | 暂存→不可变快照、末段 `-304`、零弹幕、`commitIf` | `repository_test.dart` 12 例 |
+| 2.5 | **建议勾选** | 前置失败、错误隔离、取消停止未开始分段 | `repository_test.dart` 6 例（含本轮新增的 3 段在飞取消） |
+
+**门禁结论：任务 1.1～2.5 的实现与测试门禁在本轮复跑后仍成立，无阻塞问题；本轮补上了 2.1/2.5 缺少的“默认并发窗口下取消”证据。** 本轮未修改 `tasks.md`，勾选请由用户或独立评审核对 §17 后执行；进入第 3 章前需接受 §17.6 的两条前置约定（3.5 用 `commitIf` 接真实门禁，`copyWith` 清空能力在需要时补齐）。`0.1～0.4` 的既有证据不变，Android／PiP／真机项继续按 7.2 保留“未验证”。
+
+---
+
+## 18. 第六轮独立复核：1.1～2.5 验收（2026-12-02）
+
+### 18.1 复核方式与可复现结果
+
+独立读取 `model.dart`、`repository.dart`、`grpc_req.dart`、`dm.dart`、三份测试及 `canvas_danmaku` 无关部分，并实际重跑；本轮未修改生产代码。
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge/{model,repository,grpc_cancel}_test.dart -r expanded` | `+46: All tests passed!` |
+| `flutter test --no-pub test/pages test/utils -r compact` | `+73 -2`；2 例为 `deleted_account_test.dart` 的 `GStorage.setting` 未初始化，单独复跑确认 |
+| `flutter analyze --no-pub` | `38 issues`，0 error，与基线一致 |
+| `flutter analyze --no-pub lib/pages/video/danmaku_merge lib/grpc/grpc_req.dart lib/grpc/dm.dart` | `No issues found!` |
+| `dart format --output=none --set-exit-if-changed`（7 个相关文件） | `7 files (0 changed)` |
+| `openspec validate ... --strict` | `valid` |
+
+`git status` 仅 `M lib/grpc/dm.dart`、`M lib/grpc/grpc_req.dart` 与新增目录；`pubspec.lock`、生成的 protobuf、播放侧与 UI 文件均未改。
+
+### 18.2 关键实现判断
+
+- **2.1**：`cancelToken == null` 分支与改动前 `Request().post` 路径一致，`_handleResponse` 是等价抽取（`compute` 改为 `await`，async 展平后语义不变）；传 token 时先 `Request()` 初始化再直连 `Request.dio`，`RetryInterceptor` 与 `AccountManager` 拦截器仍在链上。取消只跳过 toast，真实错误仍 toast；测试证明取消请求数 1、真实错误进入 toast 路径。
+- **2.3**：`while (active.length < maxConcurrentSegments ...)` 在单线程事件循环内最多 3 段在飞；`loadBatch` 逐来源 `await`；无“请求下一段探测结束”逻辑。
+- **2.4**：`staging` 仅在全部必需段成功后构造不可变快照；任一失败/取消返回无 snapshot；末段 `-304` 需同时满足 `segmentIndex == totalSegments && validated && code == -304`，中间段、无 code、未验证来源均失败；零弹幕返回 ready/0。repository 不自行写 store，宿主用 `commitIf` 原子替换，符合任务“宿主原子替换”。
+- **2.5**：无时长/缺 CID 零请求；网络、解析、`segmentProcessor` 异常均隔离；取消后未开始分段与后续来源不启动（新增 3 段在飞用例）。
+- **1.1/1.2**：CID 判重、目标 CID 拒绝、会话 JSON 校验、坏来源跳过；偏移每次从原始 progress 重算，负值丢弃不钳零。
+
+### 18.3 勾选决定
+
+| 任务 | 决定 | 说明 |
+|---|---|---|
+| 1.1 | 勾选 | 8 例通过 |
+| 1.2 | 勾选 | 6 例通过 |
+| 2.1 | 勾选 | 2 例 gRPC + 2 例 repository 取消 |
+| 2.2 | 勾选 | 7 例；无导航为结构性证据，UI 级留 4.2 |
+| 2.3 | 勾选 | 3 例 + 新增 3 段在飞 |
+| 2.4 | 勾选（附 3.5 前置） | 12 例；3.5 必须用 `commitIf` 接 generation/revision/CID |
+| 2.5 | 勾选（附 3.5 前置） | 6 例；关闭/目标失效的停止由 3.5 把 token 接到生命周期 |
+
+### 18.4 仍保留的非阻塞风险
+
+1. `DanmakuSource.copyWith` 不能清空可选字段；3.x/6.x 需要清空标题/封面时再补 sentinel。
+2. `loadSource` 对父 token 注册 `whenCancel.then` 无法注销；同一目标频繁加载会保留少量闭包，3.5 切换目标/销毁时统一取消即可，暂不构成泄漏。
+3. 多 P 中某 P 缺时长而回退整视频时长时，超出该 P 实际结尾的中间段会 `-304` 而整体失败。当前是安全失败，不产出半份错误数据；更好提示留到 4.x/6.x 结合 UI 处理。
+4. 2.2 的“不导航”与 2.5 的“退后台/断网无界重试”分别只有结构性和既有重试策略证据，未做 widget/真实网络断言；真实网络、toast 外观、`-412`、`state==1`、HTTP/2 中断、`compute` 后取消、Android/PiP 仍按 7.2/7.3 未验证。
+5. 全量 `dart format` 仍有 1 处既有漂移（`pgc/controller.dart`），非本变更引入。
+
+**门禁结论：1.1～2.5 通过，允许进入第 3 章；2.4/2.5 的提交与生命周期门禁必须在 3.5 闭合，未闭合前不得对外宣称多源功能可用。**
+
+
+
+---
+
+## 19. 任务 3.1～3.6 播放侧实现与测试（2026-12-02）
+
+### 19.1 范围与文件
+
+本轮只执行 tasks.md 的 **3.1～3.6**：播放侧分桶、合流读取、定向移除适配器、控制器归属与生命周期、外部来源本地重建。
+
+- 未开始第 4 章，未新增 UI 入口/弹窗/菜单；第 4 章需要的管理面板、搜索选择、分 P 顺延仍未实现。
+- 未修改 `pubspec.yaml` / `pubspec.lock`，未新增依赖，未修改生成的 protobuf，未修改 `canvas_danmaku` 及其 pub 缓存源码（只 `import` 其公开 API）。
+- 未修改 `lib/plugin/pl_player/controller.dart`：本轮不需要改动它即可满足生命周期与控制器归属要求（多源控制器由 `VideoDetailController` 持有，`PlDanmaku` 只附着/分离；`PlPlayerController` 既有的 `danmakuController.clear()`（seek 与切换解析）保持原样，外部 item 随位置监听自然重发）。
+- 会话持久化、自动恢复、外部点赞/举报/撤回、规则变化自动重建均不在本轮范围（属 6.x）。
+
+实际修改文件：
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/danmaku/controller.dart` | 修改 | 抽出可指定目标桶的过滤/同文计数/写桶内部路径；原生查询补 disposed 检查；注入式 `DanmakuPlaybackSettings`、`NativeDmSegmentLoader`；外部来源原始分段 + 独立 100ms 桶、段内分批让出、原子替换；当前位置合流；实现 `DanmakuPlaybackHost` |
+| `lib/pages/danmaku/danmaku_model.dart` | 修改 | `VideoDanmaku` 增加可选 `sourceId`/`sourceCid`/`sourceTitle`（默认 null）与 `isExternal` |
+| `lib/pages/danmaku/view.dart` | 修改 | 构造 `DanmakuPlaybackSettings`；注入屏幕控制器；附着/分离多源控制器（含 `didUpdateWidget`）；渲染时填充来源字段 |
+| `lib/pages/video/danmaku_merge/controller.dart` | 新增 | `DanmakuPlaybackHost` 契约 + `DanmakuMergeController`（generation、来源 revision、目标/来源取消、`commitIf` 提交、偏移本地重建、目标时长、dispose） |
+| `lib/pages/video/danmaku_merge/screen_removal.dart` | 新增 | 定向移除适配器（列表移除 / 静态轨道置空 / dispose 图像 / 一次 `updateOption`） |
+| `lib/pages/video/danmaku_merge/model.dart` | 修改 | 增加 `DanmakuSourceRef` 与 `DanmakuSource.ref` |
+| `lib/pages/video/controller.dart` | 修改 | 按目标创建并持有多源控制器；监听 CID 切换 generation；播放信息到达后更新目标时长；`onClose` 取消订阅并 dispose |
+| `lib/pages/video/view.dart` | 修改 | 把多源控制器传给 `PlDanmaku` |
+| `test/pages/danmaku/pl_danmaku_controller_test.dart` | 新增 | 3.1／3.2／3.3／3.4 接线／3.6 共 18 例 |
+| `test/pages/video/danmaku_merge/screen_removal_test.dart` | 新增 | 3.4 适配器单元测试 2 例 |
+| `test/pages/video/danmaku_merge/screen_removal_widget_test.dart` | 新增 | 3.4 真实 `DanmakuScreen` + 真实 `VideoDanmaku` 像素级 widget 测试 2 例 |
+| `test/pages/video/danmaku_merge/merge_controller_test.dart` | 新增 | 3.5／3.6 生命周期与重建 15 例 |
+
+`git status --short` 仅显示上述文件与既有 `M lib/grpc/dm.dart`、`M lib/grpc/grpc_req.dart`（上一轮 2.1）、`?? .workbuddy/`、`?? openspec/`、`?? lib/pages/video/danmaku_merge/`、`?? test/pages/danmaku/`、`?? test/pages/video/`。
+
+### 19.2 任务 3.1 证据（原生回归）
+
+实现：`handleDanmaku()` 的“过滤 → 同文计数 → 写桶”收敛为 `_DanmakuBucketSink.add()`，原生入口 `handleDanmaku()` 只按原顺序调用它；`_dmSegMap` 仍是原生唯一目标桶。
+
+| 用例 | 断言 |
+|---|---|
+| `native query uses cid and one-based segment index once` | `getCurrentDanmaku` 先触发 `queryDanmaku` 并返回 null；请求为 `(cid=1001, segmentIndex=1)`；同一六分钟分段内不重复请求；响应到达后桶内可取到条目 |
+| `filter, same-text count and self-send are unchanged` | 同文两条只保留首条且 `count == 2`；关键词规则与屏蔽 UID 规则各过滤一条；自己发送（`midHash == 当前账号`）既不过滤也不并入同文计数 |
+| `advanced danmaku fields pass through untouched` | `mode == 7` 的两条同文弹幕不被合并，`content/color/fontsize` 原样保留 |
+| `state == 1 reports the cid to the player` | `response.state == 1` 仍回调 `dmState.add(cid)` |
+
+### 19.3 任务 3.2 证据（外部分桶）
+
+实现要点：
+
+- 外部 `DanmakuElem` 先 `clone()` 再改 `progress`，原始分段与 `isSelf/count` 不被原地修改；`progress < 0` 或超出已知目标时长直接丢弃（`DanmakuTimeline.resolveProgressMs`）。
+- 每个来源一个 `_ExternalBucket`（原始 `SourceLoadSnapshot` + 独立 100ms 桶 + 来源引用表），构建完成后整体替换，旧偏移不累加。
+- 每个原始服务端分段使用新的 `_DanmakuBucketSink`，同文计数与过滤按分段隔离，不跨来源/跨分段误判。
+- 转换 + 过滤 + 写桶在同一循环内按 `elementBatchSize`（默认 2000）让出事件循环，段内也分批。
+
+| 用例 | 断言 |
+|---|---|
+| `raw segments are cloned, never offset in place` | 原始 `progress/isSelf/count` 不变；桶内条目 `progress == 原始 + 500`、`isSelf` 已置位、与原始对象非同一实例；`sourceRefOf` 能取回来源身份，原生条目返回 null |
+| `re-attaching the same source replaces instead of duplicating` | 同来源二次 attach 后 `externalSourceIds` 仍只有 1 个、数量不翻倍 |
+| `identical text in two sources is not cross-counted` | 两个来源同文各 `count == 1` |
+| `current filter rules apply to external conversion` | 关键词规则在外部转换时生效，只剩 1 条 |
+| `negative and out-of-duration results are dropped` | `progress + offset < 0` 与超出目标时长均丢弃，只剩合法 1 条 |
+| `a single 12000-element segment yields the event loop in-segment` | 单段 12000 条构建期间 `Timer.periodic(Duration.zero)` 至少触发 3 次（证明段内让出），最终计数 12000 |
+| `offset changes rebuild from raw without accumulation` | 1000→3000 重建后旧桶消失、新桶为 `原始 + 3000`，原始 `progress` 仍为 1000 |
+| `same-text counting is scoped to each server segment` | 两个原始分段中的同文条目各自 `count == 1` |
+
+### 19.4 任务 3.3 证据（当前位置合流）
+
+实现：`getCurrentDanmaku()` 仍按原逻辑取原生当前桶；`_external.isEmpty` 时直接返回原生桶（原返回路径，含首次读取返回 null）；有外部来源时只读各来源同一个 `progress ~/ 100` 桶，单列表直接复用、多列表才拼接。
+
+| 用例 | 断言 |
+|---|---|
+| `no external source returns the native bucket object itself` | 返回的 `List` 与 `_dmSegMap` 内对象 `identical`，未发生拷贝 |
+| `only the current bucket of each source is merged` | 1000ms 返回 `[原生1, 外部2]`、2000ms 只返回 `[外部3]`；连续 20 次跨桶读取后分段请求数仍为 1 |
+
+### 19.5 任务 3.4 证据（定向移除适配器）
+
+实现 `screen_removal.dart`：滚动/高级列表移除、静态轨道置 null、逐个 `item.dispose()`、最后以**移除前捕获的原 option** 调一次 `updateOption`；无 `clear()/pause()/resume()`，不构造改过显示字段的 option，不依赖 `lineHeight` 分支。
+
+1. 适配器单元测试（`screen_removal_test.dart`）
+
+| 用例 | 断言 |
+|---|---|
+| `removes only the matching source and repaints exactly once` | 移除 3 条（滚动/顶部/高级）；回调序列恰为 `['updateOption']`（无 clear/pause/resume）；原生与另一来源 item 保留且为同一实例；第二次移除返回 0 且不再触发重绘 |
+| `native danmaku with a real VideoDanmaku is never removed` | 原生 item 的 `extra` 是真实 `VideoDanmaku(sourceId: null)`，空 sourceId 与其它 sourceId 都不会移除它 |
+
+2. 真实 `DanmakuScreen` 像素级测试（`screen_removal_widget_test.dart`，对应 §15.5 第 5 条要求）
+
+构造：原生、来源 A（`BV1A:111`）、来源 B（`BV1B:222`）各 4 类共 12 个 item，全部 `extra` 为真实 `VideoDanmaku`；三色区分后用 `RepaintBoundary.toImage` + `rawRgba` 逐像素统计；运行态与暂停态各执行一次。
+
+| 断言 | 结果 |
+|---|---|
+| 移除前 A/B/原生三色像素均 > 0（画面可见） | 通过 |
+| `removeDanmakuSourceFromScreen` 移除数 == 4（滚动/顶部/底部/高级） | 通过 |
+| 被移除 4 个 item 移除前 `image != null`、移除后 `image == null`；保留 item 图像仍非空 | 通过 |
+| `identical(screen.option, optionBefore)` 且 `running` 前后一致（运行态 true→true、暂停态 false→false） | 通过 |
+| 集合层：A=0、B=4、原生=4；静态轨道中 A 的位置为 null、其他轨道与原 item `identical` | 通过 |
+| 画面层：移除后 A 色像素为 0，B 与原生仍 > 0（立即消失，无 clear） | 通过 |
+| ticker 恢复（暂停用例 `resume()`、运行用例继续 pump 50 帧）后 A 仍为 0，B/原生仍在 | 通过，排除“暂时不可见后重现” |
+
+### 19.6 任务 3.5 证据（控制器归属与生命周期）
+
+实现要点：
+
+- `DanmakuMergeController` 由 `VideoDetailController` 在 `onInit` 创建并持有，`onClose` 取消 CID 订阅并 dispose；`PlDanmaku` 只在 `initState/didUpdateWidget/dispose` 附着/分离 `PlDanmakuController`，不销毁来源。
+- `generation` 在目标切换与 dispose 时递增；每来源 `revision` 在重新加载时递增；目标级与来源级 `CancelToken` 通过 `_linkTokens` 串联。
+- 提交必须走 `SourceLoadStore.commitIf(canCommit: isCurrent)`，`isCurrent()` 同时校验 `!_disposed && generation && target.cid && revision`；迟到的成功结果既不提交也不更新 UI。
+- 原生异步查询与本地文件弹幕在 `await` 后检查 `_disposed`，迟到响应不写桶、不发 `dmState` 通知。
+- 宿主 `attachPlayback` 校验 `host.danmakuCid == target.cid`，不匹配则忽略。
+
+| 用例 | 断言 |
+|---|---|
+| `the target cid is rejected as a source` | 与目标同 CID 直接失败、零请求、来源列表为空 |
+| `a ready source commits, attaches and keeps its offset` | 成功快照写入 store、来源状态 ready、host 收到一次 attach 且带 `offsetMs == 1000` |
+| `an older refresh response cannot overwrite the newer one` | 同来源连续两次加载，新 revision 先完成后快照为 2 条；旧 revision 迟到（99 条）不覆盖、不重复 attach、revision 保持 2 |
+| `a failed refresh keeps the previous playable version` | 刷新失败后 store 仍为旧快照、host 桶仍为 1 条、来源状态为 failed |
+| `offset changes rebuild locally without downloading again` | `applyOffset(2000)` 后旧桶消失、新桶为 `原始+2000`，分段请求数不变 |
+| `removing a source cancels the in-flight load and detaches` | 移除后来源列表空、host 收到 detach；随后完成的在飞请求不提交、不 attach |
+| `20 rapid target switches never commit stale results` | 20 次“切目标 + 立即发起加载 + 再切走”，最后再切一次：generation == 21，来源为空，host 从未 attach，20 个 outcome 全部非成功，20 个 `BV$i:900+i` 快照均为空 |
+| `view detach/attach rebuilds buckets without reloading (PiP)` | 分离旧宿主（等价 `pipNoDanmaku` 卸载）后来源仍保留；新宿主附着后桶被重建（1000ms 桶存在、计数 1），分段请求数不变 |
+| `repeated attach (visibility/fullscreen rebuild) does not reload` | 连续两次 attach 不重复来源、不重复请求，`generation` 仍为 0（附着不算目标切换） |
+| `a host with another target cid is not attached` | CID 不匹配的宿主不接收任何数据 |
+| `late response after dispose is ignored` | dispose 后完成的加载不提交、不 attach，dispose 触发一次 detachAll |
+| `target duration update rebuilds locally only` | 目标时长 10s 后，50s 处的条目被本地重建排除（2→1），请求数不变 |
+| `clear removes every source and detaches all` | 清空后来源与快照均为空，host 收到 detachAll |
+
+### 19.7 任务 3.6 证据（外部本地重建）
+
+实现：`rebuildExternalSource(sourceId)` 用**已保存的原始分段**与**当前设置的规则**重新克隆/过滤/分桶并原子替换，不触碰网络；`DanmakuMergeController.rebuildLocal()` 是它对外的显式入口。加载与重建都通过 `_settings.filters()` 读取当时规则；未新增任何“规则变化自动重建原生桶”的流程。
+
+| 用例 | 断言 |
+|---|---|
+| `external elements keep mode/weight/colorful for emission` | 外部分桶不改写 `mode/weight`，高级弹幕仍是 `mode == 7`，发射期仍走既有 `weight` 阈值与 `DmUtils.getPosition` 分支 |
+| `rebuild re-applies filters without downloading`（host 级） | 规则改为屏蔽“广告”后重建，计数 2→1，`loader.requests` 为空 |
+| `rebuildLocal applies the latest rules without downloading`（控制器级） | `rebuildLocal` 后 host 计数 2→1，请求数不变，偏移不变 |
+| `rebuildLocal is a no-op before the source is ready` | 未就绪来源返回 false，不产生副作用 |
+
+### 19.8 命令与真实结果（本轮实际运行）
+
+```text
+D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/danmaku/pl_danmaku_controller_test.dart -r expanded
+# 00:07 +18: All tests passed!
+
+D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/screen_removal_test.dart test/pages/video/danmaku_merge/screen_removal_widget_test.dart -r expanded
+# 00:00 +4: All tests passed!        (单元 2 + widget 2)
+
+D:\dev\flutter\bin\flutter.bat test --no-pub test/pages/video/danmaku_merge/merge_controller_test.dart -r expanded
+# 00:07 +15: All tests passed!
+
+D:\dev\flutter\bin\flutter.bat test --no-pub test/pages test/utils -r compact
+# 00:08 +110 -2: Some tests failed.
+
+D:\dev\flutter\bin\flutter.bat analyze --no-pub
+# 38 issues found.   (0 error)
+
+D:\dev\flutter\bin\cache\dart-sdk\bin\dart.exe format --output=none --set-exit-if-changed lib/pages/danmaku lib/pages/video test/pages/danmaku test/pages/video
+# Formatted 63 files (1 changed) -> 仅既有 lib\pages\video\introduction\pgc\controller.dart
+```
+
+| 项目 | 结果 |
+|---|---|
+| 新增用例 | **37**（18 + 2 + 2 + 15） |
+| 全量 `test/pages test/utils` | `+110 -2`：110 = 基线 27 + 上一轮 46 + 本轮 37 |
+| 既有失败 | 仍是 `test/utils/accounts/deleted_account_test.dart` 2 例（`GStorage.setting` 未初始化），与本变更无关 |
+| analyze | 38 issues（0 error），与 0.1 基线逐项一致；本轮文件单独 analyze 为 `No issues found!` |
+| format | 本轮相关文件单独 format：`Formatted 16 files (0 changed)`；扩大范围到 `lib/pages/video` 时仅既有 `pgc/controller.dart` 漂移 |
+| 依赖/生成文件 | `pubspec.yaml`、`pubspec.lock`、protobuf、`canvas_danmaku` 均未改动 |
+
+### 19.9 本轮失败与修正（保留，不删除）
+
+1. **测试设计错误（非生产缺陷）**：首版 3.2 用例在 `setUp` 里先创建控制器、再修改 `mergeDanmaku/isLogin`，而 `DanmakuPlaybackSettings` 是值快照，导致 `count`、`isSelf` 断言失败。改为“先配置、后创建控制器”后通过；生产代码未因此改动。
+2. **测试数据错误（非生产缺陷）**：`part(durationSeconds: 600)` 实际需要 2 个六分钟分段，用例只完成第 1 段导致 30s 超时。改为 300 秒后全部通过。
+3. **断言前提错误（已修正断言）**：`getCurrentDanmaku` 在分段首次读取时按原逻辑返回 null（与改动前一致），原断言“首次即返回原生桶对象”不成立；改为“先触发一次读取，再断言返回同一对象”，同时保留原行为。
+4. **widget 测试编译修正**：`ConstantTween` 不是 const 构造；`DanmakuExtra` 上没有 `sourceId`（需先判 `is VideoDanmaku`）。均为测试代码问题。
+5. 生产代码在本轮**没有**为让测试通过而放宽断言或降低校验；唯一一轮生产代码调整是给 `PlDanmaku` 补 `didUpdateWidget` 的宿主替换处理（复核时发现遗漏）。
+
+### 19.10 与设计／规格的偏差登记（需在后续任务闭合）
+
+| 偏差 | 说明 | 归属 |
+|---|---|---|
+| 播放侧设置改为注入 `DanmakuPlaybackSettings` | 原 `PlDanmakuController` 直接依赖 `PlPlayerController`，无法在单元测试中构造（`Pref/Hive` 需要初始化）。现以窄接口注入 `mergeDanmaku/isLogin/midHash/filters/onDisabledByUp`，生产值由 `view.dart` 从 `PlPlayerController` 读取，语义不变 | 3.1／3.2 测试可验证性；后续弹幕设置变化只需改 `view.dart` 构造处 |
+| 新增 `NativeDmSegmentLoader` 注入点 | 原生分段请求改为可注入（默认仍 `DmGrpc.dmSegMobile`），用于验证 disposed 后迟到响应 | 3.1／3.5 |
+| 新增 `sourceRefOf(elem)` | 3.4 要求当前屏幕 item 带真实 `sourceId`，而 `DanmakuElem` 无来源字段且禁止改 protobuf；改用“外部桶内 `HashMap.identity` 引用表 + 按桶查找”。原生条目返回 null，`getCurrentDanmaku` 签名与返回路径未变 | 3.2 字段引入 + 3.4 生效前提；6.3 只消费不重建 |
+| `view.dart` 已在渲染时填充 `sourceId/sourceCid/sourceTitle` | 若不在渲染侧填充，3.4 在真实播放中无从匹配来源。此处只透传元数据，正文仍为 `e.content` 原文；屏幕弹幕列表/点击菜单的消费仍属 6.3 | 3.2 引入、3.4 依赖、6.3 收尾 |
+| 目标时长接入 | `VideoDetailController` 在播放信息成功后就调用 `updateTargetDuration`；时长由未知变已知时只本地重建（§14），不重新下载 | 3.5／3.6 |
+| `attachExternalSource` 会清理该来源当前屏幕 item | 设计 §5 要求“先移除或替换该来源数据桶，再处理当前屏幕”；因此刷新/改偏移后已显示条目会立即消失，seek 回去后自然重发（§9 语义） | 3.4／4.4 |
+
+### 19.11 本轮未验证项（保留，不得当作通过）
+
+1. **Android 真机 / PiP 未验证**：`pipNoDanmaku` 卸载重建只用“分离宿主 + 新宿主附着”的单元级模拟证明“不重复恢复、不重复下载”，未在真机执行；全屏/PiP 交替同样只有宿主级证据。
+2. **弹幕显示开关**：开关只改 `AnimatedOpacity`、不重建 `PlDanmaku`，本轮以“反复 attach 不重复来源/不重复请求 + 结构上无 visibility 分支”作为证据，未做真机观察。
+3. **真实网络路径未实跑**：`VideoHttp.videoIntro`、`DmGrpc.dmSegMobile`、`SearchHttp` 仍全部注入 fake；外部来源真实下载、`-412` 风控、`state == 1` 样本、HTTP/2 流中断、`compute()` 启动后取消仍未验证（承接 2.x／7.2／7.3）。
+4. **`PlDanmaku` widget 级测试缺失**：该组件强依赖 `PlPlayerController`（其字段初始化即读 `Pref`），在无 Hive 环境的 `flutter test` 中无法构造；附着/分离语义改由 `DanmakuMergeController` 层测试覆盖，`PlDanmaku` 只在 analyze 与代码走查层面验证。这是本轮最大的测试盲区，建议 7.2 真机补齐。
+5. **大来源性能**：只验证了单段 12000 条的段内让出与最终计数，未测 2×5000 来源同屏播放的实际帧率与内存（属 7.3）。
+6. **跨平台 UI 行为**：`screenController` 只在 `DanmakuScreen.createdController` 时注入；桌面窗口尺寸变化、多窗口/PiP 双实例下屏幕控制器替换未验证。
+7. `DanmakuSource.copyWith` 仍不能清空可选字段（§17.6 遗留），本轮未用到该能力。
+
+### 19.12 勾选建议与门禁结论
+
+| 任务 | 建议 | 代码证据 | 测试证据 |
+|---|---|---|---|
+| 3.1 | **建议勾选** | `_DanmakuBucketSink` 抽出、原生入口行为不变、原生查询补 `_disposed` | `pl_danmaku_controller_test.dart` 3.1 组 5 例 |
+| 3.2 | **建议勾选** | `VideoDanmaku` 三个可选字段；来源原始分段 + 独立 100ms 桶；克隆/偏移/过滤/段内分批；原子替换 | 3.2 组 8 例（含 12000 条段内让出） |
+| 3.3 | **建议勾选** | `getCurrentDanmaku` 无外部来源走原返回；只读当前桶 | 3.3 组 2 例 |
+| 3.4 | **建议勾选** | `screen_removal.dart`：列表移除 / 轨道置空 / dispose / 一次未修改 option 重绘 | 单元 2 例 + 真实 `DanmakuScreen` 运行/暂停像素级 2 例 |
+| 3.5 | **建议勾选（附真机缺口）** | `DanmakuMergeController` 归属 `VideoDetailController`；generation/revision/CID 三重门禁 + `commitIf`；目标/来源取消；dispose；原生查询 disposed 检查 | 3.5 组 13 例（含 20 次切 CID、同源连续刷新、PiP 宿主重建、迟到响应） |
+| 3.6 | **建议勾选** | `rebuildExternalSource` / `rebuildLocal` 只用已存原始分段与当前规则；无自动重建流程 | 3.6 组 4 例（host 2 + 控制器 2） |
+
+**门禁结论：任务 3.1～3.6 的实现与自动化测试门禁通过，无阻塞问题；第 3 章可在用户或独立评审核对 §19 后勾选并进入第 4 章。**
+
+需要评审特别注意的三点：
+
+1. §19.11 第 4 条：`PlDanmaku` 组件级（真实 `PlPlayerController` + 真实弹幕视图）无法在无 Hive 的测试环境构造，本轮以“控制器层 + 真实 `DanmakuScreen`”组合替代，**不能**据此宣称 PiP/全屏在真机通过。
+2. `lib/plugin/pl_player/controller.dart` 本轮**未修改**。若评审认为“弹幕开关/PiP 生命周期”必须在该文件内补钩子，属于范围追加，请先确认后再改。
+3. 本轮未修改 `tasks.md`，勾选请由用户或独立评审执行。
+
+---
+
+## 20. 第七轮独立复核：3.1～3.6 验收（2026-12-02）
+
+### 20.1 复跑结果
+
+独立读取 `controller.dart`、`view.dart`、`danmaku_model.dart`、`screen_removal.dart`、`danmaku_merge/controller.dart`、`video/controller.dart`、`video/view.dart` 及四份测试，并实际重跑；本轮未修改生产代码。
+
+| 命令 | 结果 |
+|---|---|
+| 四个新增测试文件 `-r expanded` | `+37: All tests passed!` |
+| `flutter test --no-pub test/pages test/utils -r compact` | `+110 -2`；2 例仍是 `deleted_account_test.dart` 的 `GStorage.setting` 未初始化，与前两轮一致 |
+| `flutter analyze --no-pub` | `38 issues`，0 error |
+| `flutter analyze --no-pub lib/pages/danmaku lib/pages/video/danmaku_merge lib/pages/video/controller.dart lib/pages/video/view.dart` | `No issues found!` |
+| `dart format --output=none --set-exit-if-changed`（16 个相关文件） | `16 files (0 changed)` |
+| `openspec validate ... --strict` | `valid` |
+
+`git status` 未出现 `pubspec.*`、protobuf、`canvas_danmaku` 或第 4/6 章 UI 文件；`lib/plugin/pl_player/controller.dart` 未改。
+
+### 20.2 关键实现判断
+
+- **3.1 原生不回归**：`handleDanmaku()` 只把“过滤 → 同文计数 → 写桶”收敛到 `_DanmakuBucketSink`，原生仍写 `_dmSegMap`；`getCurrentDanmaku()` 在 `_external.isEmpty` 时返回原对象，首次读取仍返回 null。5 例覆盖请求、过滤、同文、自己发送、高级弹幕与 `state == 1`。
+- **3.2 外部分桶**：外部 `DanmakuElem` 先 `clone()` 再改 `progress`，原始分段不变；每个服务端分段独立 `_DanmakuBucketSink`，同文计数不跨来源/分段；单段 12000 条按 2000 批让出事件循环，实测通过。
+- **3.3 合流读取**：只读 `progress ~/ 100` 当前桶；无外部来源返回原生对象本身，外部存在时最多做列表拼接；连续 20 次跨桶读取只触发一次分段请求。
+- **3.4 定向移除**：`screen_removal.dart` 移除滚动/高级、静态轨道置 null、释放 image、仅用当前未修改 option 调一次 `updateOption`；真实 `DanmakuScreen` + 真实 `VideoDanmaku` 的运行/暂停像素级测试均通过，原生 item 不被误删，ticker 恢复后不重现。
+- **3.5 归属与生命周期**：`DanmakuMergeController` 由 `VideoDetailController` 持有，`PlDanmaku` 只 attach/detach；`commitIf` 同时校验 generation、目标 CID、来源 revision；20 次切 CID、同源刷新、dispose 后迟到响应都有测试。PiP 只做到“宿主级分离/重建不重载”，不是真机 PiP。
+- **3.6 本地重建**：`rebuildExternalSource` / `rebuildLocal` 只用已存原始分段和当前规则，测试确认零请求；未新增“规则变化自动重建原生桶”。
+
+### 20.3 勾选决定
+
+| 任务 | 决定 | 依据 |
+|---|---|---|
+| 3.1 | 勾选 | 原生 5 例 + 返回路径代码核对 |
+| 3.2 | 勾选 | 外部分桶 8 例，含 12000 条段内让出 |
+| 3.3 | 勾选 | 合流读取 2 例 |
+| 3.4 | 勾选 | 适配器单元 2 例 + 真实 `DanmakuScreen` 像素级 2 例 |
+| 3.5 | 勾选（附 7.2 真机缺口） | 生命周期 13 例；真实 PiP/全屏/弹幕开关仍未验证 |
+| 3.6 | 勾选 | 本地重建 4 例，零请求 |
+
+### 20.4 仍保留的非阻塞风险
+
+1. **最大盲区不变**：`PlDanmaku` 组件级受 `PlPlayerController` 的 `Pref/Hive` 初始化限制，未做 widget 级 PiP/全屏/弹幕开关测试；现有证据是宿主级 + 代码走查，不能据此宣称真机通过，按 7.2 补齐。
+2. `DanmakuMergeController.attachPlayback` 对多个来源并发 `attachExternalSource`，视图重建（PiP/全屏）时会并发本地重建全部来源；来源多、单段大时可能带来瞬时 CPU/内存压力，按 7.3 做真机帧率与内存验证。
+3. 同一 CID、不同 BV 的替换只在 `sources`/`store` 层按 CID 去重；`DanmakuMergeController.addSource` 用新 `sourceId` 查找旧来源，host 里旧 `sourceId` 的桶不会被主动 detach。真实 B 站 CID 通常不会跨 BV 复用，属防御性边界，建议 4.x/6.x 补一次旧 key 清理。
+4. `updateTargetDuration` 没有 generation/revision 守卫；目标切换时旧目标的长时本地重建可能继续向旧宿主 attach。由于切换 CID 会重建 `PlDanmaku` 宿主，旧宿主随即销毁，当前不可见；仍建议 4.x 加 generation 检查。
+5. `attachExternalSource` 刷新/改偏移会先移除该来源当前屏幕 item，新数据要到下一次位置更新才出现；暂停时新增来源不会立即显示（与原生位置监听在暂停时不入库一致）。这是设计 §5/§9 的既定语义，不是本轮失败。
+6. 现有弹幕点击菜单仍用 `plPlayerController.cid` 给 **所有** `VideoDanmaku` 点赞/举报；外部条目的 `sourceCid` 尚未接入，6.4 之前若把外部条目暴露给菜单，会写错目标 CID。进入 4.x UI 前必须先加“外部条目不提供点赞/举报/撤回”的临时禁用或等待 6.4。
+7. `sourceRefOf` 每次调用会新建 `DanmakuSourceRef`；当前只在当前桶逐条调用，量级可接受，7.3 性能测试时再关注。
+
+**门禁结论：3.1～3.6 通过，允许进入第 4 章 UI；3.5 的“通过”仅指宿主级自动化与代码走查，不含 Android 真机 PiP/全屏/弹幕开关。进入 4.x 前必须先处理外部条目在现有菜单中的点赞/举报 CID 风险。**
+
+---
+
+## 21. 任务 4.1～4.4 视频页入口与来源管理 UI（2026-12-02）
+
+### 21.1 范围与文件
+
+本轮只执行 tasks.md 的 **4.1～4.4**，并先完成两项前置小修正（进入 UI 前堵住“外部条目误点赞”和“迟到结果当成功”）。
+
+- 未开始第 5 章（有效时长顺延）与第 6 章（会话恢复、外部 CID 交互）；`tasks.md` 未改动，勾选仍由用户/独立评审判定。
+- 未修改 `lib/pages/danmaku/controller.dart`、`lib/pages/video/danmaku_merge/repository.dart`、`danmaku_merge/model.dart`、`screen_removal.dart`；`danmaku_merge/controller.dart` 只改了一处（见 21.3）。
+- 未修改 `canvas_danmaku`、`pubspec.yaml`/`pubspec.lock`、任何生成 protobuf、`lib/plugin/pl_player/controller.dart`。
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/video/danmaku_merge/view.dart` | 新增 | `DanmakuMergePanel` 双视图面板、`DanmakuMergeMenuEntry` 入口、`showDanmakuMergePanel` 响应式 launcher、逐来源偏移编辑器、`DanmakuSourcesChanged` 会话 seam |
+| `lib/pages/video/widgets/header_control.dart` | 修改 | 更多菜单（`showSettingSheet`）插入多源弹幕入口，本地文件/无控制器时不显示 |
+| `lib/plugin/pl_player/view/view.dart` | 修改 | 外部条目隐藏点赞/举报/撤回；把操作区抽成可测试的 `VideoDanmakuActions`；浮层宽度改用同一操作计数 |
+| `lib/pages/video/danmaku_merge/controller.dart` | 修改 | `addSource` 迟到结果改为返回 `cancelled`（代替原 outcome） |
+| `test/plugin/pl_player/video_danmaku_actions_test.dart` | 新增 | 前置修正 1 的 widget/单元测试 7 例 |
+| `test/pages/video/danmaku_merge/panel_test.dart` | 新增 | 4.1／4.2／4.3 共 14 例 |
+| `test/pages/video/danmaku_merge/panel_management_test.dart` | 新增 | 4.4 集成 3 例（两个外部来源 + 真实 `PlDanmakuController` 原生数据） |
+| `test/pages/video/danmaku_merge/panel_harness.dart` | 新增 | 共用夹具（文件名不含 `_test`，不会被当作测试执行） |
+| `test/pages/video/danmaku_merge/merge_controller_test.dart` | 修改 | 前置修正 2 的单测 +2 例（原 15 例不变） |
+
+`git status --short`：`?? test/plugin/` 为本轮新增（`test/pages/video/`、`lib/pages/video/danmaku_merge/` 本就是未跟踪目录，`controller.dart` 因此不在 `M` 列表里）；`M` 中本轮新增的条目是 `lib/pages/video/widgets/header_control.dart` 与 `lib/plugin/pl_player/view/view.dart`。
+
+### 21.2 前置修正 1：外部来源条目不出现点赞/举报/撤回
+
+实现：`VideoDanmaku.isExternal`（`sourceId != null`）为真时，`VideoDanmakuActions` 只渲染“复制”，以及可解析时间时的跳转；点赞、点赞数、撤回/举报一律不构建。浮层宽度改用 `VideoDanmakuActions.itemCount()`，避免宽度与实际操作数不一致。
+
+抽出的原因：真实 `PLVideoPlayer` 依赖 `PlPlayerController` 的 `Pref/Hive` 初始化，无法在 `flutter test` 中构造；不抽出就只能用“模型层谓词”间接证明可见性。
+
+| 用例 | 断言 |
+|---|---|
+| `an external item only offers copy` | 外部条目（`selfSend: true`、`like: 9`）只有复制图标；点赞/点赞实心/撤回/举报图标均为 0；点赞数文本 `9` 不出现 |
+| `an external item keeps the time-jump action` | 外部 + 可解析时间：复制 + 跳转共 2 项，仍无举报/点赞 |
+| `tapping copy never triggers the hidden write actions` | 点击复制只触发复制回调，点赞/举报/撤回回调均为 0 |
+| `own native item keeps like + copy + recall` | 原生自己发送：点赞 + 复制 + 撤回，无举报，点赞数显示 |
+| `other people native item keeps like + copy + report` | 原生他人：点赞 + 复制 + 举报，无撤回 |
+| `liked native item uses the solid icon` | 已点赞用实心图标 |
+| `external items take one slot and native items take three` | `itemCount`：外部 1／2（含跳转），原生 3／4 |
+
+原生条目行为不变由后 4 例覆盖；写接口在任何一例中都没有被调用。
+
+### 21.3 前置修正 2：迟到结果返回 `cancelled`
+
+`DanmakuMergeController.addSource` 在 `isCurrent()` 为假时改为返回
+`SourceLoadOutcome.cancelled(progress.copyWith(status: cancelled, error: '已取消'))`。
+原实现把旧结果原样返回，调用方会把“已被新任务/新目标取代”的结果当成成功。
+
+| 用例（`merge_controller_test.dart`） | 断言 |
+|---|---|
+| `a stale refresh result is reported as cancelled and never committed` | 新 revision 先完成并提交（1 条、1 次 attach）；旧 revision 迟到（2 条）返回 `cancelled == true`、`success == false`、`isFailure == false`、`progress.status == cancelled`；快照仍为 1 条、attach 次数仍为 1、来源状态仍 ready |
+| `a result arriving after the target switched is cancelled` | 切目标后完成的请求返回 `cancelled`，来源列表为空、host 从未 attach |
+
+既有 15 例未修改断言，全部仍通过（`removing a source...` 与 `20 rapid target switches...` 只断言 `success == false`，与 `cancelled` 兼容）。
+
+### 21.4 任务 4.1 证据（入口与响应式面板）
+
+实现：
+
+- 入口放在视频页更多菜单 `showSettingSheet()` 内，紧跟“离线缓存”；`DanmakuMergeMenuEntry.isAvailable = !isFileSource && controller != null`，本地文件（`_initDanmakuMerge` 直接 return，控制器为 null）与直播都没有入口，也不会创建任务。
+- 面板经 `PageUtils.showVideoBottomSheet(context, maxWidth: 512)` 打开，与下载/设置面板同一约束：竖屏贴底（0.7 高）、横屏贴右（0.5 宽）、桌面最大 512；深色视频页通过 `theme` 参数沿用面板主题。
+- 面板自身不依赖 `PlPlayerController`，可独立构造，`TabBar` 双视图（添加来源 / 已合并）。
+
+| 用例 | 断言 |
+|---|---|
+| `the menu entry exists for online targets only` | 在线（`isFileSource: false` + 控制器）出现“多源弹幕”且可点击；`isFileSource: true` 不出现；控制器为 null 不出现 |
+| `availability predicate matches the spec` | 三种组合下 `isAvailable` 分别为 true/false/false |
+| `the panel lays out at portrait size`（400×860） | 标题、输入框、两个 Tab 可见；切到“已合并”显示空状态；`takeException()` 为 null（无溢出） |
+| `the panel lays out at landscape size`（820×400） | 同上 |
+| `the panel lays out at desktop size`（1280×800） | 同上 |
+
+“在线可进入”的判定用入口 widget 而不是真实视频页：真实视频页需要 `PlPlayerController`（`Pref/Hive`），无法在测试环境构造。菜单是否真的被插入 `showSettingSheet` 只做了代码走查（`header_control.dart` 中 `if (!isFileSource)` 与 `离屏缓存` 同级）。
+
+### 21.5 任务 4.2 证据（输入、搜索、详情、分 P 勾选）
+
+| 用例 | 断言 |
+|---|---|
+| `a full link resolves authoritative detail without downloads` | 完整链接 → `videoIntro` 被调用 1 次（`details.calls == [bvid]`），关键词搜索 0 次；展示标题、`共 1 个分 P`、`B 站片长`；分段请求 0 次；来源列表为空 |
+| `an av number is resolved as a direct source` | `av1` 走直解（`search.keywords` 为空）而非搜索 |
+| `keyword results become sources only after explicit selection` | 搜索后展示两条结果，未选择时 `details.calls` 为空、来源为空；点击“合并”提示“请先选择要合并的分 P”且分段请求为 0；点第一条的“选择”后取详情（仍 0 次分段请求）；`NavigatorObserver` 的 push 次数不变（不导航） |
+| `only checked parts of a multi-part source are merged` | 三分 P 只勾 P3 → 分段请求仅有 `cid 203`、来源 1 个、host 只 attach `bvid:203` |
+| `the target cid cannot be added as a source` | 来源唯一分 P 与目标同 CID 时显示“与当前视频相同，无需合并”、复选框禁用、确认后提示未选择、请求与来源均为 0 |
+
+### 21.6 任务 4.3 证据（逐来源偏移、批量进度、状态与错误）
+
+| 用例 | 断言 |
+|---|---|
+| `progress text matches the real segment count` | 700 秒 → 2 分段：加载中显示 `0/2 分段`（真实请求数 2）；两段完成后 `已就绪` + `2/2 分段` + `2 条`；`progress.loadedSegments/totalSegments == 2/2` |
+| `mixed success and failure apply independently` | 顺序请求 201→202；201 完成后批量进度显示 `正在加载 1/2 个来源`；202 失败后来源 2 条（1 ready / 1 failed），成功项已 attach，界面出现 `加载失败`、错误文案与 `1 个失败` 汇总 |
+| `a failed source can be retried and removed` | 失败项“重试”重新发起同 CID 请求，成功后 attach；随后“移除”后来源为空且 host 收到 detach |
+| `closing the panel stops UI updates from late callbacks` | 请求未返回即销毁面板；迟到结果不再触发 `setState`（`takeException()` 为 null），数据侧仍提交并 attach，`onSourcesChanged` 仍被调用 |
+
+逐来源偏移：添加视图每个已勾选分 P 有“提前/推迟 + 秒”输入，合并时作为 `offsetMs` 传入；已合并视图的偏移编辑走 300ms 去抖后 `applyOffset`（只重建该来源，不下载）。偏移方向切换的独立用例放在 4.4（见 21.7）。
+
+### 21.7 任务 4.4 证据（已合并视图与集成）
+
+集成方式：真实 `PlDanmakuController` 作宿主（注入 fake 原生分段加载器）先载入 1 条原生弹幕，再用 `DanmakuMergeController.addSource` 加入两个外部来源（A=2 条、B=1 条），然后通过面板 UI 做管理操作。
+
+| 用例 | 断言 |
+|---|---|
+| `two external sources plus native data stay isolated` | 汇总 `已合并 2 个来源 · 3 条弹幕`，两张来源卡在位；改 A 偏移为推迟 5 秒后：A 旧桶消失、新桶 `原始+5000`，**B 的桶仍是同一实例**、B 计数不变，原生计数与原生桶（`identical`）不变，`positionMs/paused/pauseCalls/seekCalls` 不变；`onSourcesChanged` 被触发且最后一份只含元数据（无 `rawSegments`/`elems`/`content`）；移除 B 后只剩 A、B 计数 0；关闭并重开面板后分段请求数不变（不重复下载）；清空需二次确认，确认后来源与外部桶全空、原生桶仍是同一实例、播放状态不变、视图回到空状态 |
+| `cancelling the clear dialog keeps every source` | 取消后来源 2 个、A/B/原生计数不变 |
+| `renaming the offset direction only affects that source` | 推迟 5 秒 → 提前 5 秒后 A 的条目因落负被排除（计数 0），B 与原生不变 |
+
+“播放位置和暂停状态不变”的证据强度：面板不持有播放器对象，只能通过 `DanmakuPlaybackHost` 影响数据；用例中的 `_PlayerState`（位置 42000ms、暂停中）没有任何代码路径可改，并逐操作断言未变。**这不是真机 PiP/全屏验证。**
+
+### 21.8 命令与真实结果（本轮实际运行）
+
+```text
+D:/dev/flutter/bin/flutter.bat test --no-pub test/plugin/pl_player/video_danmaku_actions_test.dart -r expanded
+# 00:08 +7: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge/panel_test.dart -r expanded
+# 00:10 +14: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge/panel_management_test.dart -r expanded
+# 00:08 +3: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge/merge_controller_test.dart -r expanded
+# 00:06 +17: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages test/utils test/plugin -r compact
+# 00:11 +136 -2: Some tests failed.
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub
+# 38 issues found.  (0 error；与 0.1 基线逐项一致)
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub lib/pages/video/danmaku_merge lib/pages/video/widgets/header_control.dart lib/plugin/pl_player/view/view.dart
+# No issues found!
+
+D:/dev/flutter/bin/cache/dart-sdk/bin/dart.exe format --output=none --set-exit-if-changed lib/pages/video/danmaku_merge lib/pages/video/widgets/header_control.dart lib/plugin/pl_player/view/view.dart test/pages/video/danmaku_merge test/plugin/pl_player
+# Formatted 17 files (0 changed)
+
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+# Change 'add-multi-source-danmaku' is valid
+```
+
+| 项目 | 结果 |
+|---|---|
+| 本轮新增用例 | **26**（7 + 14 + 3 + 2） |
+| 全量 `test/pages test/utils test/plugin` | `+136 -2`：136 = 前几轮累计 110（基线 27 + 1.x～3.x 的 83）+ 本轮 26 |
+| 既有失败 | 仍是 `test/utils/accounts/deleted_account_test.dart` 2 例（`GStorage.setting` 未初始化），与本变更无关 |
+| analyze | 38 issues（0 error），与基线一致；本轮文件单独 analyze 为 `No issues found!` |
+| format | 17 个相关文件 `0 changed` |
+| 依赖/生成文件 | `pubspec.*`、protobuf、`canvas_danmaku` 均未改动 |
+
+### 21.9 本轮失败与修正（保留，不删除）
+
+1. **面板测试首版把目标 CID 当成可选来源**：`_loadDetail` 对单分 P 来源默认勾选，未排除“来源分 P 的 CID == 目标 CID”，导致 `the target cid cannot be added as a source` 用例拿到“当前视频无需重复合并”而不是“请先选择”。修法：默认勾选与 `_togglePart`/`_mergeSelected` 都显式排除目标 CID（本地约束，不依赖服务端）。
+2. **进度用例数据错误（非生产缺陷）**：首版用 `completeAll` 把同一批 2 条弹幕同时塞进 2 个分段，实际计数是 4，断言 `2 条` 失败。改为每段各 1 条后通过。
+3. **真实宿主没有 `detached`/`detachAllCount` 记录**：4.4 首版照抄 `_FakeHost` 的字段导致编译失败；改为断言 `externalSourceIds` / `externalDanmakuCount` 这类真实可观察状态。
+4. **analyze 新增 6 条告警**（未用 import、`_PlayerState` 可选参数从未传入、`cascade_invocations`）：全部在测试代码，已修；修复后全量回到 38。
+5. **浮层收起时机的偏差（已回退）**：抽出操作区时首版把 `onTap` 改成同步、立即收起浮层，等于改变了“等写请求返回再收起”的既有行为。已改回 `Future<void>? Function()` + `await`，与改动前一致。
+
+### 21.10 与设计/规格的偏差与 seam 登记
+
+| 偏差／取舍 | 说明 | 归属 |
+|---|---|---|
+| 面板不依赖 `PlPlayerController` | 整个面板只吃 `DanmakuMergeController` + 可注入 `DanmakuMergeRepository`，因此能独立做 widget 测试；视频页只负责打开和主题 | 4.1 可测试性 |
+| 抽出 `VideoDanmakuActions` | 真实播放器视图无法在测试中构造，只能把“操作集合”独立出来断言可见性 | 前置修正 1 的测试前提；6.4 会在这里接回 `sourceCid` |
+| 批量合并在面板里逐条调用 `addSource` | `addBatch` 是顺序 await 且中途不通知，界面拿不到逐来源进度；面板循环调用同一公开接口 `addSource` 以获得“加载中→就绪/失败”的逐项状态。`addBatch` 本身未改 | 4.3 |
+| 会话 seam 只有 `DanmakuSourcesChanged` | 面板在每次来源集合变化后回调一次，只传元数据；**不写任何存储**。视频页目前传入 null，真正写入（版本化、逐条校验、应用级写入队列、LRU）属 6.1 | **6.1 前置**（按本轮指令只留 seam） |
+| 面板内不缓存 `SourcePartInfo` 到磁盘 | 重试优先用本会话内的 `_knownParts`，否则用 `DanmakuSource` 元数据重建且 `validated: false`（不再把“末段 -304 视为空段”） | 4.3 重试 |
+| 偏移单位只支持“秒” | 普通偏移输入为整数秒 + 提前/推迟；`mm:ss` 偏移属于 5.1 的有效时长文本解析，不在本轮 | 4.3 |
+
+### 21.11 本轮未验证项与已知限制（保留，不得当作通过）
+
+1. **真机未验证**：Android/Windows 真机上的面板外观、横竖屏切换（尤其全屏/PiP 中打开面板）、深色视频页主题、桌面窗口拖拽均未执行；只有 3 种尺寸的 widget 布局测试。
+2. **真实网络未跑**：`SearchHttp.searchByType`、`VideoHttp.videoIntro`、`DmGrpc.dmSegMobile` 仍全部注入 fake；真实搜索首屏、`-412` 风控、受限视频未验证（承接 2.x／7.2）。
+3. **真实 UGC/PGC 目标未打开过入口**：入口只在 `header_control` 内插入并靠 analyze + 代码走查，未在真机点击。`DanmakuMergeMenuEntry` 单测覆盖的是判定与渲染，不是“真的插进了更多菜单”。
+4. **单来源内部分段进度不流式**：`DanmakuLoadProgress.loadedSegments` 只在整来源提交后变化，所以加载中固定显示 `0/N 分段`。要显示“第 2/3 段”需要 repository 暴露进度回调（该文件归核心模型，本轮不动）——若评审认为这是 4.3 的必需要求，请先批准 interface 变更。
+5. **面板打开期间切分 P 无 UI 失效提示**：切换分 P 后 `switchTarget` 会清空来源、generation 递增，旧操作不会跨目标提交（3.5 已验证），但已打开的面板不会主动提示或关闭；属生命周期细化，建议 6.2 一起处理。
+6. **`initialKeyword` 未接线**：`DanmakuMergePanel` 支持预填关键词，视频页当前没有传入（设计只要求“可预填、由用户主动搜索”）。
+7. **重试对“非本会话添加”的来源**：按元数据重建 `SourcePartInfo` 且 `validated: false`，只有 6.2 恢复场景才会走到；该路径本轮无真实来源可用，未做端到端验证。
+
+### 21.12 勾选建议与门禁结论
+
+| 任务 | 建议 | 代码证据 | 测试证据 |
+|---|---|---|---|
+| 4.1 | **建议勾选（附真机缺口）** | `DanmakuMergeMenuEntry` + `showSettingSheet` 接入；`showDanmakuMergePanel` 复用 `showVideoBottomSheet`；本地文件/无控制器无入口 | 入口可见性 2 例 + 三种尺寸布局 3 例 |
+| 4.2 | **建议勾选** | 链接/BV/av 直解、关键词首屏、选择后取详情展开分 P、多分 P 勾选、未选择提示 | 5 例（含“不导航”“仅展开不下载正文”“空选择零请求”） |
+| 4.3 | **建议勾选（附进度流式限制）** | 逐来源偏移（合并前/合并后两条路径，合并后 300ms 去抖）、逐来源状态与错误、重试/移除、关闭后不更新 UI | 4 例（进度文本 0/2→2/2、混合成功失败、重试与移除、关闭面板迟到回调） |
+| 4.4 | **建议勾选（附 6.1 前置说明）** | 已合并视图数量/偏移/移除/清空（二次确认）、`DanmakuSourcesChanged` seam | 3 例，含真实 `PlDanmakuController` + 原生桶实例不变 + 播放位置/暂停态不变 + 重开不重复下载 |
+
+**门禁结论：4.1～4.4 的自动化与 widget 门禁通过，无阻塞问题；两项前置修正（外部条目隐藏点赞/举报/撤回、迟到结果返回 `cancelled`）均已落地并有测试。允许进入第 5 章。**
+
+需要评审特别注意：
+
+1. 4.3 的“进度文本与实际分段一致”只保证“文本 == `loadedSegments/totalSegments` 且与实际分段数一致”，**不是**分段级实时进度（21.11 第 4 条）。
+2. 4.4 的“持久化同步触发”本轮只是 seam 被调用（且只带元数据），真正写入属 6.1；不要把 4.4 的通过理解为“恢复能力已具备”。
+3. 本轮所有“播放不中断”的证据都是结构性的（面板拿不到播放器）+ host 调用记录 + 假播放状态，**没有**真机暂停/seek/倍速/全屏/PiP 观察。
+
+---
+
+## 22. 第八轮独立复核：4.1～4.4 验收与勾选（2026-12-02）
+
+### 22.1 复核方式
+
+- 只读复核 4.x 的实现与测试：`lib/pages/video/danmaku_merge/view.dart`、`lib/pages/video/widgets/header_control.dart`、`lib/plugin/pl_player/view/view.dart`、`lib/pages/video/danmaku_merge/controller.dart`，以及 `panel_test.dart`、`panel_management_test.dart`、`panel_harness.dart`、`video_danmaku_actions_test.dart`、`merge_controller_test.dart`。
+- 不采用实现模型自报结果；在 Windows 主机上重新运行下列命令。当前沙箱 PATH 不含系统目录与 Git，执行前仅把 `C:\Windows\System32`、`C:\Windows`、`C:\Program Files\Git\cmd` 加回 PATH，未改仓库环境。
+- 本轮复核**未修改生产代码**，只更新本节、`tasks.md` 勾选、`design.md` 与 `EXECUTION_GUIDE.md` 的阶段状态。
+
+### 22.2 复跑命令与真实结果
+
+```text
+flutter test --no-pub test/plugin/pl_player/video_danmaku_actions_test.dart \
+  test/pages/video/danmaku_merge/panel_test.dart \
+  test/pages/video/danmaku_merge/panel_management_test.dart \
+  test/pages/video/danmaku_merge/merge_controller_test.dart -r expanded
+# 00:02 +41: All tests passed!（7 + 14 + 3 + 17）
+
+flutter test --no-pub test/pages test/utils test/plugin -r compact
+# 00:10 +136 -2: Some tests failed.
+
+flutter analyze --no-pub
+# 38 issues found.（0 error；与既有基线一致）
+
+flutter analyze --no-pub lib/pages/video/danmaku_merge \
+  lib/pages/video/widgets/header_control.dart lib/plugin/pl_player/view/view.dart
+# No issues found!
+
+dart format --output=none --set-exit-if-changed \
+  lib/pages/video/danmaku_merge lib/pages/video/widgets/header_control.dart \
+  lib/plugin/pl_player/view/view.dart test/pages/video/danmaku_merge test/plugin/pl_player
+# Formatted 17 files (0 changed)
+
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+# Change 'add-multi-source-danmaku' is valid
+```
+
+| 项目 | 复核结果 |
+|---|---|
+| 4.x 相关 4 个测试文件 | **41 例全部通过**（7 + 14 + 3 + 17），与 §21 报告一致 |
+| 全量 `test/pages test/utils test/plugin` | **+136 -2**，与 §21 报告一致；`-2` 仍是既有 `deleted_account_test.dart` 的 `GStorage.setting` 未初始化 |
+| 静态分析 | 38 issues / **0 error**；本轮 3 个 UI 路径单独分析 `No issues found!` |
+| 格式 | 17 个相关文件 **0 changed** |
+| OpenSpec | strict valid |
+| 依赖/生成物 | `git status` 未见 `pubspec.*`、protobuf 或 `canvas_danmaku` 改动；新增仍是 `danmaku_merge/view.dart` 与对应测试 |
+
+### 22.3 逐任务复核结论
+
+| 任务 | 独立结论 | 复核依据与保留项 |
+|---|---|---|
+| 4.1 | **通过（附真机入口缺口）** | 入口可见性 2 例、三种尺寸布局 3 例通过；`header_control.dart` 的 `showSettingSheet()` 插入位置与“离线缓存”同级，代码走查成立。未在真机点击真实视频页菜单，留 7.2。 |
+| 4.2 | **通过** | 完整链接/AV 直解、关键词首获结果后不自动取详情、点击选择才取详情、只勾 P3 只请求 `cid 203`、`NavigatorObserver` push 数不变、空选择提示与零请求，共 5 例。未把“关键词分页/排序”纳入首版。 |
+| 4.3 | **通过（附进度与生命周期限制）** | `0/2 → 2/2` 分段文本、混合成功/失败独立生效、失败重试/移除、关闭面板后迟到回调不 `setState`，共 4 例。进度仍是来源级提交后更新，不是分段级实时流（21.11 第 4 条）；批量循环跨目标续跑登记为 6.2 前置（22.4 第 1 条）。 |
+| 4.4 | **通过（附 6.1/7.2 说明）** | 真实 `PlDanmakuController` + 原生桶 + 两来源：改 A 偏移时 B 桶 `identical`、原生计数/桶不变；移除 B 只影响 B；清空二次确认、重开不重复下载；播放位置/暂停态/暂停与 seek 调用数不变，共 3 例。持久化仅是 `DanmakuSourcesChanged` seam 被调用，真正写入属 6.1；“播放不中断”仍是结构性证据，非真机 PiP/全屏。 |
+
+### 22.4 代码走查新增发现（不改变 4.x 的 UI 验收，但必须登记）
+
+1. **批量合并跨目标续跑（需在 6.2 前修）**：`_mergeSelected` 只在循环开头检查 `_controller.isDisposed`；面板关闭后循环继续，若此时 `switchTarget` 切了 CID，下一次 `addSource(part)` 会以**新 generation** 发起，旧分 P 可能被加入新目标。这个路径不受“旧请求 generation 门禁”保护，因为它是切目标之后才开始的新请求。当前 4.3 用例只覆盖单来源关闭面板，未覆盖“多来源批量中切目标”；6.2 应加目标 CID 捕获/中止与对应测试，7.3 再验证无跨视频弹幕。
+2. **`_batchDone` 不计 `cancelled`**：`success/failed` 之外的结果不推进批量计数；目标切换导致取消时，进度文本可能停在中间值。与第 1 条同属 6.2 生命周期细化。
+3. **`_confirmClear` 未取消 `_offsetTimers`**：清空前 300ms 内输入的偏移定时器仍会触发一次 `applyOffset`（源已不存在，返回 false）；无数据后果，但应在清空时清理。
+4. **面板不订阅 `sources`**：`_buildMergedView` 直接读 `_controller.sources`，自身操作靠 `_refreshUi()`；6.2 自动恢复或外部来源变化时，面板打开期间不会自动重建列表。已由 §21.11 第 5 条登记，6.2 处理。
+5. **`_OffsetEditor` 亚秒截断**：`offsetMs.abs() ~/ 1000` 会把 1500ms 显示成 1 秒；当前普通 UI 只支持整数秒，5.x 写入非整秒前必须修显示/回填。
+6. **`DanmakuSourcesChanged` 生产端仍为 null**：4.4 只证明 seam 可被调用且序列化不含正文；“来源变化自动持久化”尚未接线，属 6.1。
+7. **入口未判 `isDisposed`**：页面关闭瞬间 `DanmakuMergeMenuEntry.isAvailable` 仍可能为 true；低风险，6.2 一并收紧。
+
+### 22.5 勾选与门禁
+
+- `tasks.md` 的 **4.1、4.2、4.3、4.4 已勾选**。勾选含义是“4.x 的代码/自动化/widget 门禁通过”，不包含 22.4 第 1 条的跨目标批量续跑、6.1 的真实持久化、7.2 的真机入口/PiP/全屏。
+- **4.x 门禁通过，允许进入任务 5.1～5.4（多分 P 有效时长顺延）。**
+- 进入 6.2 前必须先处理 22.4 第 1、2、3 条；7.3 必须验证“切目标后无跨视频弹幕”。4.1 的真机菜单点击、4.4 的真机播放不中断仍按 7.2 保留为未验证项。
+- 本轮没有把任何未验证项写成已通过；§21 的历史限制继续有效，§22 只补充独立复核结论。
+
+---
+
+## 23. 第九轮独立复核：4.x 复跑与 4.5 升级（2026-12-02）
+
+### 23.1 复跑结果
+
+| 命令 | 结果 |
+|---|---|
+| 4.x 四个测试文件（actions 7 + panel 14 + management 3 + merge 17） | `+41: All tests passed!` |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | `+136 -2`；2 例仍是既有 `deleted_account_test.dart` |
+| `flutter analyze --no-pub` 三个 UI 路径 | `No issues found!` |
+| 17 个相关文件 `dart format` | `0 changed` |
+| `openspec validate ... --strict` | `valid` |
+
+`git status` 未见 `pubspec.*`、protobuf、`canvas_danmaku` 改动；4.x 的 41 例与 §22 记录一致。
+
+### 23.2 跨目标批量问题已确认，不是理论风险
+
+`_mergeSelected` 只在每轮开头检查 `_controller.isDisposed`，**没有捕获 generation 或目标 CID**；循环里的 `addSource(part)` 读的是控制器**当前**的 `_target` 与 `_generation`。因此“批量进行中切 CID”后，旧分 P 会作为新 generation 下的全新请求发起，`isCurrent()` 会通过，旧分 P 被加入新目标。`_retry` 有同样缺口。
+
+现有 4.x 测试没有任何 `switchTarget` 调用，41 例不覆盖这条路径；§22.4 第 1 条是真实缺陷，不是理论边界。
+
+影响：用户在批量合并多个分 P 时切到另一 P/另一视频，旧分 P 的弹幕会出现在新目标下，形成跨视频污染；这比 5.x 的顺延显示错误更严重。
+
+### 23.3 处置决定
+
+- 4.1～4.4 仍保持勾选：它们的 UI/自动化范围没有失败，缺陷属于批量生命周期补丁。
+- 新增 **4.5**（见 `tasks.md`，未勾选）：捕获 generation/目标 CID 守卫 `_mergeSelected` 与 `_retry`，`_batchDone` 计入 cancelled，`_confirmClear` 取消偏移定时器，并补“批量中切 CID”测试。
+- **建议先完成 4.5 再开始 5.1～5.4**。5.x 正好是多分 P 切换场景，先修可避免在顺延功能联调时把跨目标污染误判为顺延问题；若用户坚持先 5.x，4.5 也不得晚于 6.2。
+- 7.3 仍需在真机验证“切目标后无跨视频弹幕”。
+
+### 23.4 其余已知项
+
+§22.4 第 2～7 条（`_batchDone`、清空时定时器、面板不订阅 `sources`、亚秒截断、`DanmakuSourcesChanged` 生产端为 null、入口未判 disposed）继续有效；4.5 只闭合前三条中与批量/清空直接相关的部分，其余留 6.1/6.2。真机入口、PiP/全屏、真实网络仍未验证。
+
+**门禁结论：4.x UI 验收成立，但 4.5 未完成前不进入 5.x；4.5 通过后再放行 5.1～5.4。**
+
+---
+
+## 24. 任务 4.5 批量合并跨目标修复（2026-12-02）
+
+### 24.1 背景与范围
+
+§23.2 已确认：`_mergeSelected` 只在每轮开头判断 `_controller.isDisposed`，循环里的 `addSource(part)` 读的是控制器**当前**的 `_target/_generation`，因此“批量进行中切 CID”会让旧分 P 作为新 generation 的全新请求发起，`isCurrent()` 通过并被写入新目标。`_retry` 有同样缺口。
+
+本轮只做 4.5，不改播放核心（`pages/danmaku/**`、`danmaku_merge/controller.dart`、`repository.dart` 均未改动）、不碰 `pubspec.*`/protobuf/`canvas_danmaku`、不提前做第 5/6 章。
+
+实际修改文件：
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/video/danmaku_merge/view.dart` | 修改 | 目标绑定（`_boundGeneration`/`_boundTargetCid`/`_isTargetBound`）、`_mergeSelected` 逐轮守卫与中止提示、`_retry` 守卫、`_batchDone` 计入 cancelled、`_confirmClear` 取消偏移定时器、已合并空状态显示中止提示 |
+| `test/pages/video/danmaku_merge/panel_test.dart` | 修改 | 新增 `4.5 batch target guard` 组 4 例 |
+| `test/pages/video/danmaku_merge/panel_management_test.dart` | 修改 | 新增“清空后旧偏移定时器不得污染重新加入的来源”1 例 |
+
+`panel_harness.dart` 无需改动（已有 `switchTarget` 所需的控制器与 `SegmentServer`）。
+
+### 24.2 代码差异说明
+
+1. **目标绑定**：`initState` 记录 `_boundGeneration`/`_boundTargetCid`；`_isTargetBound` 同时校验未销毁、generation 与 CID。面板属于打开时的目标，切 P/切视频后这份 UI 不再发起任何加载。
+2. **`_mergeSelected`**：函数开头捕获 `generation` 与 `targetCid`，`isSameTarget()` 每轮 `addSource` 前校验；不满足即 `stopped = true; break;`，**不发起后续请求**。若在最后一个来源在飞时才切目标，循环结束后再补一次判断并标记 `stopped`。启动时若发现已切目标（`!_isTargetBound`），直接以“目标已切换，请重新打开多源弹幕”返回，一个请求都不发。
+3. **中止提示**：`stopped` 时 `_mergeHint = '目标已切换，批量已停止'`；由于切目标后 `switchTarget` 会清空来源列表，已合并视图进入空状态，所以空状态也渲染该提示（同一 `dm-merge-hint` key），否则用户根本看不到。
+4. **`_retry`**：先捕获 `generation/targetCid` 并校验 `_isTargetBound`，目标已变直接返回，不调用 `addSource`。
+5. **`_batchDone`**：改为 `success + failed + cancelled`，取消也属于“已处理”，进度不再停在中途；批量汇总文案改为组合式（`已合并 N 个来源` / `M 个失败，可重试或移除` / `K 个已取消`）。
+6. **`_confirmClear`**：在 `clearSources()` 前取消并清空 `_offsetTimers`。
+7. **不使用 `mounted` 中止**：循环只以目标/generation 为中止条件；`_refreshUi` 在未挂载时天然 no-op，`_emitSources` 继续执行，因此面板关闭后同目标批量仍会在后台跑完。
+
+### 24.3 新增测试与断言
+
+`panel_test.dart` → `4.5 batch target guard`：
+
+| 用例 | 断言 |
+|---|---|
+| `switching the target mid batch stops further requests` | 2 个分 P 的批量，第一段请求在飞时 `switchTarget(cid:999)`，再放行该请求：`segments.cids == [201]`（202 从未发起）、`controller.sources` 为空、`snapshotOf('BV1GJ411x7h7:201') == null`（无跨目标快照）、`host.attached` 为空（旧分 P 未附着）、界面出现“目标已切换，批量已停止”、无异常 |
+| `a batch started on a stale panel does not fire at all` | 先正常完成 2 个分 P，再切目标；回到添加视图再次点“合并”：分段请求数不变、提示“目标已切换，请重新打开多源弹幕”、来源为空 |
+| `retry after a target switch requests nothing` | 单来源失败后切目标，旧卡片仍在屏上时点“重试”：请求数不变、来源为空、host 未 attach |
+| `closing the panel keeps the batch running on the same target` | 批量启动后立刻销毁面板：第二个分 P 仍被请求、两个来源都 ready、host 依次 attach 两个来源（证明不是用 `mounted` 粗暴中止） |
+
+`panel_management_test.dart`：
+
+| 用例 | 断言 |
+|---|---|
+| `a stale offset timer cannot touch a source re-added after clear` | 偏移输入排队 300ms 定时器 → 200ms 时清空并确认 → 立刻重新加入同一 CID（偏移 0）→ 越过 300ms：`offsetMs` 仍为 0、`externalBucketAt(A,1000)` 存在、`externalBucketAt(A,8000)` 为 null |
+
+既有 `4.3 ... closing the panel stops UI updates from late callbacks` 未修改，继续通过（证明关闭面板只会跳过 UI 更新，不会中止批量）。
+
+### 24.4 变异验证（证明新测试有牙，不是空断言）
+
+为确认测试真的能抓住这两个缺陷，临时改坏生产代码、跑对应用例、再恢复（**恢复后已复跑全部命令，见 24.5**）：
+
+| 变异 | 结果 |
+|---|---|
+| 去掉 `_mergeSelected` 里的 `break`（只标记不停止） | `switching the target mid batch stops further requests` 失败：`Expected: [201] / Actual: [201, 202]`（正是 §23.2 描述的跨目标续跑） |
+| 去掉 `_confirmClear` 的定时器取消 | `a stale offset timer cannot touch a source re-added after clear` 失败：`Expected: <0> / Actual: <7000>` |
+
+### 24.5 命令与真实结果（恢复实现后）
+
+```text
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge -r compact
+# 00:11 +89: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages test/utils test/plugin -r compact
+# 00:10 +141 -2: Some tests failed.
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub
+# 38 issues found.（0 error；与既有基线一致）
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub lib/pages/video/danmaku_merge
+# No issues found!
+
+D:/dev/flutter/bin/cache/dart-sdk/bin/dart.exe format --output=none --set-exit-if-changed \
+  lib/pages/video/danmaku_merge/view.dart test/pages/video/danmaku_merge
+# Formatted 10 files (0 changed)
+```
+
+| 项目 | 结果 |
+|---|---|
+| `test/pages/video/danmaku_merge` 全目录 | **89 例全部通过**（本轮 +5：panel 4 + management 1） |
+| 全量 `test/pages test/utils test/plugin` | `+141 -2`；141 = 上一轮 136 + 本轮 5；`-2` 仍是既有 `deleted_account_test.dart`（`GStorage.setting` 未初始化） |
+| analyze | 38 issues / 0 error，与基线一致；`danmaku_merge` 单独分析 `No issues found!` |
+| format | 本轮 10 个文件 **0 changed** |
+| 依赖/生成物 | 未改 `pubspec.*`、protobuf、`canvas_danmaku`；`git status` 无新增依赖文件 |
+
+补充：把 format 范围放大到整个 `lib` 时，只有既有的 `lib/pages/video/introduction/pgc/controller.dart` 报“会变更”（§19.8 已登记的既有漂移，本轮未修改该文件，`git status` 中无该文件）。
+
+### 24.6 本轮失败与修正（保留，不删除）
+
+1. **测试自身缺陷（非生产缺陷）**：`a batch started on a stale panel does not fire at all` 首版在第一段放行后没放行第二段，批量一直停在 `_merging = true`，确认按钮被禁用、点击无效果，导致“目标已切换提示”断言失败。改为两段都放行后通过；生产代码未因此改动。
+2. **管理视图测试用错宿主能力**：首版想用 `host.attached` 观察 `applyOffset` 是否被调用，但该用例用的是真实 `PlDanmakuController`（没有 `attached` 记录）。改为“清空后重新加入同一 CID，旧定时器若触发会把 7 秒偏移套到新来源”这一可观察后果，并用 24.4 的变异证明其有效性。
+
+### 24.7 偏差与限制
+
+| 项 | 说明 |
+|---|---|
+| 面板绑定后不可跨目标复用 | 切 P/切视频后这份面板变为只读（所有发起动作都被拒绝并给提示），需要用户重新打开面板。这是 4.5 的既定语义，换取“旧 UI 绝不向新目标发请求”。 |
+| `_isTargetBound` 以面板 `initState` 为基准 | 目标在面板打开后才确定（如播放信息晚到导致 `cid` 首次赋值）时，面板会提前失效。当前 `_initDanmakuMerge` 在建控制器时已固定初始目标，`cid.listen` 只在切换时触发，实测无此路径；如后续 6.2 改成延迟绑定需重新评审。 |
+| 中止提示只在“已合并/空状态”显示 | 切目标后来源被清空，提示落在空状态；不额外弹 toast，避免与 `SmartDialog` 初始化要求耦合。 |
+| 仍未处理 | 面板不订阅 `sources`（§22.4 第 4 条）、亚秒偏移截断（第 5 条）、`DanmakuSourcesChanged` 生产端为 null（第 6 条）、入口未判 disposed（第 7 条）——均属 6.1/6.2。 |
+
+### 24.8 勾选建议与门禁结论
+
+| 任务 | 建议 | 代码证据 | 测试证据 |
+|---|---|---|---|
+| 4.5 | **建议勾选** | `view.dart`：目标绑定 + `_mergeSelected` 逐轮 `isSameTarget()` 守卫与 `break` + 结束补判、`_retry` 守卫、`_batchDone` 计入 cancelled、`_confirmClear` 取消定时器、空状态展示中止提示 | panel 4 例 + management 1 例；另有两处变异验证证明测试能抓住原缺陷 |
+
+**门禁结论：4.5 的实现与自动化门禁通过，§23.2 的跨目标续跑缺陷已闭合，无阻塞问题；可以放行 5.1～5.4。**
+
+必须同时记住的限制：
+
+1. 本轮“旧分 P 不进新目标”的证据是 widget 级：`segments.cids`、`controller.sources`、`snapshotOf`、`host.attached`。**真机**“批量中切 P 后画面无跨视频弹幕”仍属 7.3 未验证项。
+2. `_retry` 守卫利用的是“面板绑定的目标已变”，不是每个来源自带目标身份；若 6.2 引入跨目标复用的面板实例，需要重新审视。
+3. 4.5 只闭合 §22.4 第 1、2、3 条中与批量/清空直接相关的部分，第 4～7 条继续有效。
+
+---
+
+## 25. 第十轮独立复核：4.5 验收（2026-12-02）
+
+### 25.1 复跑结果
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge -r compact` | `+89: All tests passed!`（本轮 +5：panel 4 + management 1） |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | `+141 -2`；2 例仍是既有 `deleted_account_test.dart` 的 `GStorage.setting` 未初始化 |
+| `flutter analyze --no-pub lib/pages/video/danmaku_merge` | `No issues found!` |
+| `dart format --output=none --set-exit-if-changed`（`danmaku_merge` + 测试） | `14 files (0 changed)` |
+| `openspec validate ... --strict` | `valid` |
+
+`git status` 未见 `pubspec.*`、protobuf、`canvas_danmaku` 或第 5/6 章文件；本轮生产代码只改 `view.dart`。
+
+### 25.2 代码核对
+
+- `initState` 记录 `_boundGeneration/_boundTargetCid`，`_isTargetBound` 同时校验 disposed、generation、目标 CID；目标切回旧 CID 也会因 generation 变化而失效，必须重开面板。
+- `_mergeSelected` 在启动前先拒绝过期面板；每轮 `addSource` 前校验捕获的 generation/CID，循环结束后再补判一次，覆盖“最后一个请求在飞时切目标”。
+- `_batchDone` 按 success + failed + cancelled 计数；`_confirmClear` 在 `clearSources()` 前取消并清空 `_offsetTimers`。
+- 循环内**没有** `mounted` 判断，面板关闭但目标不变时批量继续；这由“closing the panel keeps the batch running on the same target”用例证明，不是用关闭面板粗暴中止。
+- 测试断言能看到真实差异：切目标后 `segments.cids == [201]`、`sources` 为空、`snapshotOf('$sourceBvid:201') == null`、`host.attached == []`。报告给出的变异结果（去掉 break 得到 `[201, 202]`、去掉定时器取消得到 `7000`）与这些断言一致；我未重复变异实验，只核对了断言与代码路径。
+
+### 25.3 勾选决定
+
+| 任务 | 决定 | 说明 |
+|---|---|---|
+| 4.5 | **勾选** | 3 个允许文件；89 例通过；跨目标、过期面板、重试、同目标关闭继续、清空定时器均有测试 |
+
+### 25.4 保留限制
+
+1. 证据是 widget 级；“真机批量中切 P 后画面无跨视频弹幕”仍属 7.3 未验证。
+2. 切目标后面板变为只读、需重开，是 4.5 的既定语义；不要在 6.2 复用同一面板实例跨目标。
+3. `_retry` 依赖“面板绑定目标”，若 6.2 引入跨目标复用的面板，需要重新评审。
+4. §22.4 第 4～7 条（面板不订阅 `sources`、亚秒截断、`DanmakuSourcesChanged` 生产端为 null、入口未判 disposed）继续有效，留 6.1/6.2。
+5. 真机入口、PiP/全屏、真实网络与 `-412` 仍按 7.2/7.3 未验证。
+
+**门禁结论：4.5 通过，跨目标批量缺陷闭合；可以进入 5.1～5.4。5.x 若要写入非整秒偏移，先修 `_OffsetEditor` 的 `~/1000` 截断。**

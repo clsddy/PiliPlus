@@ -2246,7 +2246,17 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
 
     final seekOffset = _getValidOffset(item.content.text);
 
-    final overlayWidth = _actionItemWidth * (seekOffset == null ? 3 : 4);
+    final extra = item.content.extra;
+
+    // 外部来源条目在第一版不提供点赞/举报/撤回：这些操作仍会落在目标 CID 上，
+    // 按来源 CID 接回属任务 6.4，此处先隐藏入口，避免写错目标。
+    // 操作格数由 `VideoDanmakuActions` 统一给出，避免浮层宽度与实际操作不一致。
+    final overlayWidth =
+        _actionItemWidth *
+        VideoDanmakuActions.itemCount(
+          isExternal: extra is VideoDanmaku && extra.isExternal,
+          seekOffset: seekOffset,
+        );
 
     final top = dy + item.height + _triangleHeight + 2;
 
@@ -2265,8 +2275,6 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
       return const SizedBox.shrink();
     }
 
-    final extra = item.content.extra;
-
     return Positioned(
       right: right,
       top: top,
@@ -2278,84 +2286,27 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
           children: switch (extra) {
             null => throw UnimplementedError(),
             VideoDanmaku() => [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  _dmActionItem(
-                    extra.isLike
-                        ? const Icon(
-                            size: 20,
-                            CustomIcons.player_dm_tip_like_solid,
-                            color: Colors.white,
-                          )
-                        : const Icon(
-                            size: 20,
-                            CustomIcons.player_dm_tip_like,
-                            color: Colors.white,
-                          ),
-                    onTap: () => HeaderControl.likeDanmaku(
-                      extra,
-                      plPlayerController.cid!,
-                    ),
-                  ),
-                  if (extra.like > 0)
-                    Positioned(
-                      left: _actionItemWidth - 10.5,
-                      top: 0,
-                      child: Text(
-                        extra.like.toString(),
-                        style: const TextStyle(
-                          fontSize: 10.5,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                ],
+              VideoDanmakuActions(
+                extra: extra,
+                selfSend: item.content.selfSend,
+                seekOffset: seekOffset,
+                onLike: () =>
+                    HeaderControl.likeDanmaku(extra, plPlayerController.cid!),
+                onCopy: () => Utils.copyText(item.content.text),
+                onRecall: () => HeaderControl.deleteDanmaku(
+                  extra.id,
+                  plPlayerController.cid!,
+                ),
+                onReport: () => HeaderControl.reportDanmaku(
+                  context,
+                  extra: extra,
+                  ctr: plPlayerController,
+                ),
+                onSeek: () => plPlayerController.seekTo(
+                  Duration(seconds: seekOffset!),
+                ),
+                onActionDone: _removeDmAction,
               ),
-
-              _dmActionItem(
-                const Icon(
-                  size: 19,
-                  CustomIcons.player_dm_tip_copy,
-                  color: Colors.white,
-                ),
-                onTap: () => Utils.copyText(item.content.text),
-              ),
-              if (item.content.selfSend)
-                _dmActionItem(
-                  const Icon(
-                    size: 20,
-                    CustomIcons.player_dm_tip_recall,
-                    color: Colors.white,
-                  ),
-                  onTap: () => HeaderControl.deleteDanmaku(
-                    extra.id,
-                    plPlayerController.cid!,
-                  ),
-                )
-              else
-                _dmActionItem(
-                  const Icon(
-                    size: 20,
-                    CustomIcons.player_dm_tip_back,
-                    color: Colors.white,
-                  ),
-                  onTap: () => HeaderControl.reportDanmaku(
-                    context,
-                    extra: extra,
-                    ctr: plPlayerController,
-                  ),
-                ),
-              if (seekOffset != null)
-                _dmActionItem(
-                  const Icon(
-                    size: 18,
-                    Icons.gps_fixed_outlined,
-                    color: Colors.white,
-                  ),
-                  onTap: () =>
-                      plPlayerController.seekTo(Duration(seconds: seekOffset)),
-                ),
             ],
             LiveDanmaku() => [
               _dmActionItem(
@@ -2392,6 +2343,151 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
             ],
           },
         ),
+      ),
+    );
+  }
+}
+
+/// 视频弹幕点击菜单的操作区（点赞 / 复制 / 撤回或举报 / 时间跳转）。
+///
+/// 之所以从播放器视图抽出：真实视图强依赖 `PlPlayerController` 的 `Pref/Hive`
+/// 初始化，无法在 `flutter test` 中构造，而这个操作集合必须能被 widget 测试
+/// 直接断言。
+///
+/// 外部来源条目（[VideoDanmaku.isExternal]）第一版只有“复制”，不提供点赞、
+/// 举报和撤回：这三项目前都写在目标 CID 上，按来源 CID 接回属任务 6.4，
+/// 在此之前暴露入口会写错目标。
+class VideoDanmakuActions extends StatelessWidget {
+  const VideoDanmakuActions({
+    required this.extra,
+    required this.selfSend,
+    required this.seekOffset,
+    required this.onLike,
+    required this.onCopy,
+    required this.onRecall,
+    required this.onReport,
+    required this.onSeek,
+    this.onActionDone,
+    super.key,
+  });
+
+  static const double itemWidth = 40;
+  static const double itemHeight = 35.0 - _triangleHeight;
+
+  final VideoDanmaku extra;
+
+  /// 是否为当前账号自己发送（决定撤回还是举报）。
+  final bool selfSend;
+
+  /// 弹幕文本内可解析的时间，非空时额外提供跳转操作。
+  final int? seekOffset;
+
+  // 与既有实现一致：先 await 操作，再收起浮层。
+  final Future<void>? Function() onLike;
+  final Future<void>? Function() onCopy;
+  final Future<void>? Function() onRecall;
+  final Future<void>? Function() onReport;
+  final Future<void>? Function() onSeek;
+
+  /// 每次操作后回调（真实视图用它收起浮层）。
+  final VoidCallback? onActionDone;
+
+  /// 操作格数，供浮层宽度定位使用。
+  static int itemCount({
+    required bool isExternal,
+    required int? seekOffset,
+  }) => (isExternal ? 1 : 3) + (seekOffset == null ? 0 : 1);
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      children: [
+        if (!extra.isExternal)
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              _item(
+                extra.isLike
+                    ? const Icon(
+                        size: 20,
+                        CustomIcons.player_dm_tip_like_solid,
+                        color: Colors.white,
+                      )
+                    : const Icon(
+                        size: 20,
+                        CustomIcons.player_dm_tip_like,
+                        color: Colors.white,
+                      ),
+                onLike,
+              ),
+              if (extra.like > 0)
+                Positioned(
+                  left: itemWidth - 10.5,
+                  top: 0,
+                  child: Text(
+                    extra.like.toString(),
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        _item(
+          const Icon(
+            size: 19,
+            CustomIcons.player_dm_tip_copy,
+            color: Colors.white,
+          ),
+          onCopy,
+        ),
+        if (!extra.isExternal) ...[
+          if (selfSend)
+            _item(
+              const Icon(
+                size: 20,
+                CustomIcons.player_dm_tip_recall,
+                color: Colors.white,
+              ),
+              onRecall,
+            )
+          else
+            _item(
+              const Icon(
+                size: 20,
+                CustomIcons.player_dm_tip_back,
+                color: Colors.white,
+              ),
+              onReport,
+            ),
+        ],
+        if (seekOffset != null)
+          _item(
+            const Icon(
+              size: 18,
+              Icons.gps_fixed_outlined,
+              color: Colors.white,
+            ),
+            onSeek,
+          ),
+      ],
+    );
+  }
+
+  Widget _item(Widget child, Future<void>? Function() onTap) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () async {
+        await onTap();
+        onActionDone?.call();
+      },
+      child: SizedBox(
+        width: itemWidth,
+        height: itemHeight,
+        child: Center(child: child),
       ),
     );
   }
