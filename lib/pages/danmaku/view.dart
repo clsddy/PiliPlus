@@ -3,9 +3,12 @@ import 'dart:convert';
 import 'package:PiliPlus/grpc/bilibili/community/service/dm/v1.pb.dart';
 import 'package:PiliPlus/pages/danmaku/controller.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
+import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/danmaku_utils.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:get/get.dart';
@@ -20,6 +23,9 @@ class PlDanmaku extends StatefulWidget {
   final bool isFileSource;
   final Size size;
 
+  /// 多源弹幕控制器由视频详情页持有，本组件只负责附着/分离。
+  final DanmakuMergeController? danmakuMergeController;
+
   const PlDanmaku({
     super.key,
     required this.cid,
@@ -28,6 +34,7 @@ class PlDanmaku extends StatefulWidget {
     required this.isFullScreen,
     required this.isFileSource,
     required this.size,
+    this.danmakuMergeController,
   });
 
   @override
@@ -47,10 +54,21 @@ class _PlDanmakuState extends State<PlDanmaku> {
   void initState() {
     super.initState();
     _plDanmakuController = PlDanmakuController(
-      widget.cid,
-      playerController,
-      widget.isFileSource,
+      cid: widget.cid,
+      settings: DanmakuPlaybackSettings(
+        mergeDanmaku: playerController.mergeDanmaku,
+        isLogin: Accounts.main.isLogin,
+        midHash: playerController.midHash,
+        filters: () => playerController.filters,
+        onDisabledByUp: (cid) => playerController.dmState.add(cid),
+      ),
+      isFileSource: widget.isFileSource,
+      fileDirectory: widget.isFileSource
+          ? () => (playerController.dataSource as FileSource).dir
+          : null,
     );
+    // 只附着既有来源；不会因此重新下载。
+    widget.danmakuMergeController?.attachPlayback(_plDanmakuController);
     if (playerController.enableShowDanmaku.value) {
       if (widget.isFileSource) {
         _plDanmakuController.initFileDmIfNeeded();
@@ -68,6 +86,14 @@ class _PlDanmakuState extends State<PlDanmaku> {
   @override
   void didUpdateWidget(PlDanmaku oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(
+      oldWidget.danmakuMergeController,
+      widget.danmakuMergeController,
+    )) {
+      // 目标不变但宿主控制器被替换时，只重新附着，不重新下载。
+      oldWidget.danmakuMergeController?.detachPlayback(_plDanmakuController);
+      widget.danmakuMergeController?.attachPlayback(_plDanmakuController);
+    }
     if (oldWidget.notFullscreen != widget.notFullscreen &&
         !DanmakuOptions.sameFontScale) {
       _controller?.updateOption(
@@ -118,6 +144,8 @@ class _PlDanmakuState extends State<PlDanmaku> {
       final danmakuWeight = DanmakuOptions.danmakuWeight;
       for (DanmakuElem e in currentDanmakuList) {
         if (e.weight < danmakuWeight) continue;
+        // 原生弹幕的 source 为 null；外部来源携带来源标识，正文保持原文。
+        final sourceRef = _plDanmakuController.sourceRefOf(e);
         if (e.mode == 7) {
           try {
             _controller!.addDanmaku(
@@ -129,6 +157,9 @@ class _PlDanmakuState extends State<PlDanmaku> {
                   id: e.id.toInt(),
                   mid: e.midHash,
                   like: e.likeCount.toInt(),
+                  sourceId: sourceRef?.sourceId,
+                  sourceCid: sourceRef?.cid,
+                  sourceTitle: sourceRef?.title,
                 ),
               ),
             );
@@ -150,6 +181,9 @@ class _PlDanmakuState extends State<PlDanmaku> {
                 id: e.id.toInt(),
                 mid: e.midHash,
                 like: e.likeCount.toInt(),
+                sourceId: sourceRef?.sourceId,
+                sourceCid: sourceRef?.cid,
+                sourceTitle: sourceRef?.title,
               ),
             ),
           );
@@ -163,6 +197,9 @@ class _PlDanmakuState extends State<PlDanmaku> {
     playerController
       ..removePositionListener(videoPositionListen)
       ..removeStatusLister(playerListener);
+    // 只分离宿主：来源数据保留在多源控制器中，PiP 重建后可重新附着。
+    widget.danmakuMergeController?.detachPlayback(_plDanmakuController);
+    _plDanmakuController.screenController = null;
     _plDanmakuController.dispose();
     _controller = null;
     super.dispose();
@@ -183,6 +220,7 @@ class _PlDanmakuState extends State<PlDanmaku> {
         child: DanmakuScreen<DanmakuExtra>(
           createdController: (e) {
             playerController.danmakuController = _controller = e;
+            _plDanmakuController.screenController = e;
           },
           option: option,
           size: widget.size,

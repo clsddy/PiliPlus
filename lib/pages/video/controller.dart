@@ -40,6 +40,8 @@ import 'package:PiliPlus/pages/common/publish/publish_route.dart';
 import 'package:PiliPlus/pages/search/widgets/search_text.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
 import 'package:PiliPlus/pages/video/download_panel/view.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/controller.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/model.dart';
 import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/pages/video/medialist/view.dart';
@@ -134,6 +136,14 @@ class VideoDetailController extends GetxController
   bool get setSystemBrightness => plPlayerController.setSystemBrightness;
   bool get removeSafeArea => plPlayerController.removeSafeArea;
   double get uiScale => plPlayerController.uiScale;
+
+  /// 多源弹幕控制器：按当前目标创建并由本页面持有。
+  ///
+  /// 生命周期独立于 `PlDanmaku` 是否挂载（Android PiP 会卸载弹幕视图），
+  /// 目标切换时只切换 generation 并取消旧任务，页面销毁时才 dispose。
+  DanmakuMergeController? _danmakuMergeController;
+  DanmakuMergeController? get danmakuMergeController => _danmakuMergeController;
+  StreamSubscription<int>? _cidSubscription;
 
   late VideoItem firstVideo;
   String? videoUrl;
@@ -436,6 +446,39 @@ class VideoDetailController extends GetxController
           ? 1
           : 0,
     );
+
+    _initDanmakuMerge();
+  }
+
+  /// 按当前目标建立多源控制器，并在目标 CID 变化时切换 generation。
+  void _initDanmakuMerge() {
+    if (isFileSource) return;
+    final controller = DanmakuMergeController(
+      initialTarget: _buildDanmakuTarget(),
+    );
+    _danmakuMergeController = controller;
+    _cidSubscription = cid.listen((value) {
+      // 新目标的时长要等它的播放信息返回，先按未知处理。
+      controller.switchTarget(
+        _buildDanmakuTarget(cid: value, withDuration: false),
+      );
+    });
+  }
+
+  DanmakuTarget _buildDanmakuTarget({int? cid, bool withDuration = true}) =>
+      DanmakuTarget(
+        cid: cid ?? this.cid.value,
+        bvid: isUgc ? bvid : null,
+        durationMs: withDuration ? _knownTargetDurationMs : null,
+      );
+
+  /// 播放信息尚未返回时 `data` 仍在 late 初始化阶段。
+  int? get _knownTargetDurationMs {
+    try {
+      return data.timeLength;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> getMediaList({
@@ -898,6 +941,8 @@ class VideoDetailController extends GetxController
 
     if (result case Success(:final response)) {
       data = response;
+      // 目标时长已知后仅在本地按范围重建外部来源，不重新下载正文。
+      unawaited(_danmakuMergeController?.updateTargetDuration(data.timeLength));
       if (data.dash != null) await _supplementVideoQualities();
 
       languages.value = data.language?.items;
@@ -1292,6 +1337,10 @@ class VideoDetailController extends GetxController
   @override
   void onClose() {
     cid.close();
+    _cidSubscription?.cancel();
+    _cidSubscription = null;
+    _danmakuMergeController?.dispose();
+    _danmakuMergeController = null;
     if (isFileSource) {
       cacheLocalProgress();
     }
