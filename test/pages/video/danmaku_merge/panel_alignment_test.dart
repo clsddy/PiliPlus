@@ -588,6 +588,45 @@ void main() {
       // 写回的是毫秒偏移：0 与 12 分钟。
       expect(controller.sources.map((source) => source.offsetMs), [0, 720000]);
     });
+
+    testWidgets('a source switch inside the debounce still saves the old bv', (
+      tester,
+    ) async {
+      // 检视意见 §29.4 第 1 条：350ms 内切换来源不得丢掉旧 BV 的这次输入。
+      details.videos[otherBvid] = sourceVideo(
+        bvid: otherBvid,
+        pages: [
+          sourcePart(cid: 301, page: 1, duration: 600),
+          sourcePart(cid: 302, page: 2, duration: 600),
+        ],
+      );
+      final store = MemoryPartAlignmentStore();
+      await pumpPanel(
+        tester,
+        controller: controller,
+        size: alignmentSize,
+        alignmentStore: store,
+      );
+      await openDetail(tester);
+      await selectParts(tester, [202]);
+      await enableAlignment(tester);
+
+      await tester.enterText(find.byKey(const Key('dm-align-total')), '24:00');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(store.writeCount, 0, reason: '去抖未到点');
+
+      // 去抖到点前切换来源：旧来源这一刻的输入必须写回旧 BV。
+      await tester.enterText(
+        find.byKey(const Key('dm-merge-input')),
+        otherBvid,
+      );
+      await tester.tap(find.byKey(const Key('dm-merge-search')));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(store.entries[sourceBvid]?.totalLength, '24:00');
+      expect(store.entries[otherBvid], isNull, reason: '新来源没有输入');
+    });
   });
 }
 

@@ -34,6 +34,7 @@ import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/pages/video/post_panel/popup_menu_text.dart';
 import 'package:PiliPlus/pages/video/post_panel/view.dart';
+import 'package:PiliPlus/pages/video/widgets/danmaku_interaction.dart';
 import 'package:PiliPlus/pages/video/widgets/header_control.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/bottom_control_type.dart';
@@ -2248,13 +2249,15 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
 
     final extra = item.content.extra;
 
-    // 外部来源条目在第一版不提供点赞/举报/撤回：这些操作仍会落在目标 CID 上，
-    // 按来源 CID 接回属任务 6.4，此处先隐藏入口，避免写错目标。
+    final targetCid = plPlayerController.cid!;
+    // 外部来源条目用来源 CID（`VideoDanmakuActions` 内部按 extra 解析），
+    // 原生条目回退目标 CID；来源条目一律不显示撤回（任务 6.4）。
     // 操作格数由 `VideoDanmakuActions` 统一给出，避免浮层宽度与实际操作不一致。
     final overlayWidth =
         _actionItemWidth *
         VideoDanmakuActions.itemCount(
           isExternal: extra is VideoDanmaku && extra.isExternal,
+          selfSend: item.content.selfSend,
           seekOffset: seekOffset,
         );
 
@@ -2289,15 +2292,14 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
               VideoDanmakuActions(
                 extra: extra,
                 selfSend: item.content.selfSend,
+                targetCid: targetCid,
                 seekOffset: seekOffset,
-                onLike: () =>
-                    HeaderControl.likeDanmaku(extra, plPlayerController.cid!),
+                onLike: (target) =>
+                    HeaderControl.likeDanmaku(extra, target.cid),
                 onCopy: () => Utils.copyText(item.content.text),
-                onRecall: () => HeaderControl.deleteDanmaku(
-                  extra.id,
-                  plPlayerController.cid!,
-                ),
-                onReport: () => HeaderControl.reportDanmaku(
+                onRecall: (target) =>
+                    HeaderControl.deleteDanmaku(target.id, target.cid),
+                onReport: (target) => HeaderControl.reportDanmaku(
                   context,
                   extra: extra,
                   ctr: plPlayerController,
@@ -2354,13 +2356,14 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
 /// 初始化，无法在 `flutter test` 中构造，而这个操作集合必须能被 widget 测试
 /// 直接断言。
 ///
-/// 外部来源条目（[VideoDanmaku.isExternal]）第一版只有“复制”，不提供点赞、
-/// 举报和撤回：这三项目前都写在目标 CID 上，按来源 CID 接回属任务 6.4，
-/// 在此之前暴露入口会写错目标。
+/// 外部来源条目同样提供点赞与举报，但写入目标是
+/// `DanmakuInteractionTarget.of(extra)` 解析出的**来源 CID + 服务器原始 ID**；
+/// 原生条目回退目标 CID。`sourceId` 非空时一律不提供撤回（任务 6.4）。
 class VideoDanmakuActions extends StatelessWidget {
   const VideoDanmakuActions({
     required this.extra,
     required this.selfSend,
+    required this.targetCid,
     required this.seekOffset,
     required this.onLike,
     required this.onCopy,
@@ -2379,63 +2382,74 @@ class VideoDanmakuActions extends StatelessWidget {
   /// 是否为当前账号自己发送（决定撤回还是举报）。
   final bool selfSend;
 
+  /// 当前目标 CID：原生条目的回退值。
+  final int targetCid;
+
   /// 弹幕文本内可解析的时间，非空时额外提供跳转操作。
   final int? seekOffset;
 
+  /// 解析后的交互目标（CID / 原始 ID / 是否可撤回）。
+  DanmakuInteractionTarget get target =>
+      DanmakuInteractionTarget.of(extra, targetCid: targetCid);
+
   // 与既有实现一致：先 await 操作，再收起浮层。
-  final Future<void>? Function() onLike;
+  final Future<void>? Function(DanmakuInteractionTarget target) onLike;
   final Future<void>? Function() onCopy;
-  final Future<void>? Function() onRecall;
-  final Future<void>? Function() onReport;
+  final Future<void>? Function(DanmakuInteractionTarget target) onRecall;
+  final Future<void>? Function(DanmakuInteractionTarget target) onReport;
   final Future<void>? Function() onSeek;
 
   /// 每次操作后回调（真实视图用它收起浮层）。
   final VoidCallback? onActionDone;
 
   /// 操作格数，供浮层宽度定位使用。
+  ///
+  /// 恒有点赞与复制；第三格在“自己发送的原生条目”是撤回，其余情况是举报
+  /// （外部条目即使自己发送也不显示撤回，因此只有两格）。
   static int itemCount({
     required bool isExternal,
+    required bool selfSend,
     required int? seekOffset,
-  }) => (isExternal ? 1 : 3) + (seekOffset == null ? 0 : 1);
+  }) {
+    final third = selfSend ? (isExternal ? 0 : 1) : 1;
+    return 2 + third + (seekOffset == null ? 0 : 1);
+  }
 
   @override
   Widget build(BuildContext context) {
+    final target = this.target;
     return Row(
       mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
       children: [
-        if (!extra.isExternal)
-          Stack(
-            clipBehavior: Clip.none,
-            children: [
-              _item(
-                extra.isLike
-                    ? const Icon(
-                        size: 20,
-                        CustomIcons.player_dm_tip_like_solid,
-                        color: Colors.white,
-                      )
-                    : const Icon(
-                        size: 20,
-                        CustomIcons.player_dm_tip_like,
-                        color: Colors.white,
-                      ),
-                onLike,
-              ),
-              if (extra.like > 0)
-                Positioned(
-                  left: itemWidth - 10.5,
-                  top: 0,
-                  child: Text(
-                    extra.like.toString(),
-                    style: const TextStyle(
-                      fontSize: 10.5,
+        Stack(
+          clipBehavior: Clip.none,
+          children: [
+            _item(
+              extra.isLike
+                  ? const Icon(
+                      size: 20,
+                      CustomIcons.player_dm_tip_like_solid,
+                      color: Colors.white,
+                    )
+                  : const Icon(
+                      size: 20,
+                      CustomIcons.player_dm_tip_like,
                       color: Colors.white,
                     ),
-                  ),
+              () => onLike(target),
+            ),
+            if (extra.like > 0)
+              Positioned(
+                left: itemWidth - 10.5,
+                top: 0,
+                child: Text(
+                  extra.like.toString(),
+                  style: const TextStyle(fontSize: 10.5, color: Colors.white),
                 ),
-            ],
-          ),
+              ),
+          ],
+        ),
         _item(
           const Icon(
             size: 19,
@@ -2444,26 +2458,24 @@ class VideoDanmakuActions extends StatelessWidget {
           ),
           onCopy,
         ),
-        if (!extra.isExternal) ...[
-          if (selfSend)
-            _item(
-              const Icon(
-                size: 20,
-                CustomIcons.player_dm_tip_recall,
-                color: Colors.white,
-              ),
-              onRecall,
-            )
-          else
-            _item(
-              const Icon(
-                size: 20,
-                CustomIcons.player_dm_tip_back,
-                color: Colors.white,
-              ),
-              onReport,
+        if (selfSend && target.canRecall)
+          _item(
+            const Icon(
+              size: 20,
+              CustomIcons.player_dm_tip_recall,
+              color: Colors.white,
             ),
-        ],
+            () => onRecall(target),
+          )
+        else if (!selfSend)
+          _item(
+            const Icon(
+              size: 20,
+              CustomIcons.player_dm_tip_back,
+              color: Colors.white,
+            ),
+            () => onReport(target),
+          ),
         if (seekOffset != null)
           _item(
             const Icon(

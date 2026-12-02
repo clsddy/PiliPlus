@@ -123,6 +123,9 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
   late final TabController _tabController;
   late final TextEditingController _inputController;
 
+  /// 控制器侧来源变化（自动恢复、切目标清空）的订阅。
+  StreamSubscription<void>? _sourcesSub;
+
   final Set<int> _selectedCids = <int>{};
   final Map<int, int> _pendingOffsetMs = <int, int>{};
   final Map<String, SourcePartInfo> _knownParts = <String, SourcePartInfo>{};
@@ -179,6 +182,11 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
       ..addListener(_onTabChanged);
     _boundGeneration = _controller.generation;
     _boundTargetCid = _controller.target.cid;
+    // 自动恢复在后台进行（任务 6.2），面板必须跟随来源集合变化重绘，
+    // 否则恢复完成/失败后“已合并”视图仍停在空状态。
+    _sourcesSub = _controller.sources.listen((_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
@@ -194,6 +202,7 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
     }
     // 关闭面板后不得再触发待计算的顺延（规格：关闭后不重算）。
     _alignDebouncer.dispose();
+    _sourcesSub?.cancel();
     _equalLengthController.dispose();
     _totalLengthController.dispose();
     for (final controller in _alignPartControllers.values) {
@@ -1046,6 +1055,14 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
     if (!mounted) return;
     switch (res) {
       case Success(:final response):
+        // 5.4 边界：350ms 去抖内切换来源时，旧来源的输入还没落盘，
+        // 而 `_resetAlignmentFor` 会清空输入框。这里先把旧 BV 的输入写回，
+        // 再替换详情，避免旧来源的这次输入丢失（不新增第二套存储键）。
+        if (_detail case final previous? when previous.bvid != response.bvid) {
+          if (_alignEnabled || _alignDebouncer.isPending) {
+            _persistAlignment();
+          }
+        }
         setState(() {
           _searching = false;
           _detail = response;

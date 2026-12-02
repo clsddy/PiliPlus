@@ -33,6 +33,7 @@ import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/action_item.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/menu_row.dart';
+import 'package:PiliPlus/pages/video/widgets/danmaku_interaction.dart';
 import 'package:PiliPlus/pages/video/widgets/header_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
@@ -264,7 +265,8 @@ class HeaderControl extends StatefulWidget {
           }
           return DanmakuHttp.danmakuReport(
             reason: reasonType,
-            cid: ctr.cid!,
+            // 外部条目用来源 CID；原生条目没有来源身份，回退目标 CID。
+            cid: extra.sourceCid ?? ctr.cid!,
             id: extra.id,
             content: reasonDesc,
           );
@@ -1553,69 +1555,50 @@ class HeaderControlState extends State<HeaderControl>
       itemBuilder: (context, index) {
         final item = list[index];
         final extra = item.content.extra! as VideoDanmaku;
+        final target = DanmakuInteractionTarget.of(
+          extra,
+          targetCid: plPlayerController.cid!,
+        );
         return ListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: 14),
           onLongPress: () => Utils.copyText(item.content.text),
+          // 正文保持原文；来源标题只作为副标题展示，不参与过滤或改写。
           title: Text(
             item.content.text,
             style: const TextStyle(fontSize: 14),
           ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Builder(
-                builder: (context) => Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    iconButton(
-                      onPressed: () async {
-                        if (await HeaderControl.likeDanmaku(
-                              extra,
-                              plPlayerController.cid!,
-                            ) &&
-                            context.mounted) {
-                          (context as Element).markNeedsBuild();
-                        }
-                      },
-                      icon: extra.isLike
-                          ? const Icon(CustomIcons.player_dm_tip_like_solid)
-                          : const Icon(CustomIcons.player_dm_tip_like),
-                    ),
-                    if (extra.like > 0)
-                      Positioned(
-                        left: 24.5,
-                        top: 1.5,
-                        child: Text(
-                          extra.like.toString(),
-                          style: const TextStyle(
-                            fontSize: 10.5,
-                            letterSpacing: 0,
-                            // fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (item.content.selfSend)
-                iconButton(
-                  onPressed: () => HeaderControl.deleteDanmaku(
-                    extra.id,
-                    plPlayerController.cid!,
-                  ).then((_) => item.expired = true),
-                  icon: const Icon(CustomIcons.player_dm_tip_recall),
-                )
-              else
-                iconButton(
-                  onPressed: () => HeaderControl.reportDanmaku(
-                    context,
-                    extra: extra,
-                    ctr: plPlayerController,
+          subtitle: target.isExternal
+              ? Text(
+                  '来源：${target.sourceTitle?.trim().isNotEmpty == true ? target.sourceTitle : target.cid}',
+                  key: Key('dm-source-label-${target.cid}-${target.id}'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: Theme.of(context).colorScheme.outline,
                   ),
-                  icon: const Icon(CustomIcons.player_dm_tip_back),
-                ),
-            ],
+                )
+              : null,
+          trailing: DanmakuListActions(
+            extra: extra,
+            selfSend: item.content.selfSend,
+            targetCid: plPlayerController.cid!,
+            onLike: (target) async {
+              if (await HeaderControl.likeDanmaku(extra, target.cid) &&
+                  context.mounted) {
+                (context as Element).markNeedsBuild();
+              }
+            },
+            onRecall: (target) => HeaderControl.deleteDanmaku(
+              target.id,
+              target.cid,
+            ).then((_) => item.expired = true),
+            onReport: (target) => HeaderControl.reportDanmaku(
+              context,
+              extra: extra,
+              ctr: plPlayerController,
+            ),
           ),
         );
       },

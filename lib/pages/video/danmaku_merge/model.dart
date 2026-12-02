@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:PiliPlus/utils/id_utils.dart';
 
 /// Current playing target. CID is mandatory; BV is optional for PGC targets.
@@ -386,6 +388,9 @@ class DanmakuTargetSession {
   final int updatedAtMs;
   final List<DanmakuSource> sources;
 
+  /// 会话键：与 [DanmakuTarget.key] 一致（BV 可空，CID 必填）。
+  String get key => '${targetBvid ?? ''}:$targetCid';
+
   DanmakuTarget get target => DanmakuTarget(cid: targetCid, bvid: targetBvid);
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -429,6 +434,94 @@ class DanmakuTargetSession {
       updatedAtMs: updatedAtMs,
       sources: collection.sources,
     );
+  }
+}
+
+/// 版本化会话集合：一个存储键内按目标保存，最近 [maxTargets] 个目标。
+///
+/// 只承载 [DanmakuTargetSession]（来源元数据），不含弹幕正文、原始分段或
+/// 任何运行期进度；解码逐条校验，坏条目只跳过自己，不影响其他会话。
+class DanmakuSessionBook {
+  DanmakuSessionBook([Map<String, DanmakuTargetSession>? sessions])
+    : sessions = <String, DanmakuTargetSession>{...?sessions};
+
+  static const int schemaVersion = 1;
+
+  /// 最近目标数量上限（LRU）。
+  static const int maxTargets = 20;
+
+  final Map<String, DanmakuTargetSession> sessions;
+
+  int get length => sessions.length;
+
+  bool get isEmpty => sessions.isEmpty;
+
+  DanmakuTargetSession? operator [](String key) => sessions[key];
+
+  /// 写入或替换一个目标；来源被清空等价于删除该目标，避免清空后又被恢复。
+  void upsert(DanmakuTargetSession session) {
+    if (session.sources.isEmpty) {
+      sessions.remove(session.key);
+      return;
+    }
+    sessions[session.key] = session;
+  }
+
+  bool remove(String key) => sessions.remove(key) != null;
+
+  /// 按 `updatedAt` 只保留最近 [maxTargets] 个目标，超出的移除最旧项。
+  void trim([int maxTargets = DanmakuSessionBook.maxTargets]) {
+    if (maxTargets <= 0) {
+      sessions.clear();
+      return;
+    }
+    if (sessions.length <= maxTargets) return;
+    final keys = sessions.keys.toList(growable: false)
+      ..sort((a, b) {
+        final byTime = sessions[b]!.updatedAtMs.compareTo(
+          sessions[a]!.updatedAtMs,
+        );
+        return byTime != 0 ? byTime : a.compareTo(b);
+      });
+    for (final key in keys.skip(maxTargets)) {
+      sessions.remove(key);
+    }
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'version': schemaVersion,
+    'targets': <String, dynamic>{
+      for (final entry in sessions.entries) entry.key: entry.value.toJson(),
+    },
+  };
+
+  String encode() => jsonEncode(toJson());
+
+  /// 解码并逐条校验；任何一层失败都按“没有可用会话”降级，绝不抛出。
+  static DanmakuSessionBook decode(Object? raw) {
+    final book = DanmakuSessionBook();
+    if (raw is! String || raw.trim().isEmpty) return book;
+    Object? parsed;
+    try {
+      parsed = jsonDecode(raw);
+    } catch (_) {
+      return book;
+    }
+    if (parsed is! Map) return book;
+    if (_asInt(parsed['version']) != schemaVersion) return book;
+    final targets = parsed['targets'];
+    if (targets is! Map) return book;
+    for (final entry in targets.entries) {
+      final key = entry.key;
+      if (key is! String) continue;
+      final session = DanmakuTargetSession.tryFromJson(entry.value);
+      if (session == null) continue;
+      // 键与内容不一致视为损坏条目：跳过它，其他会话照常可用。
+      if (session.key != key) continue;
+      if (session.sources.isEmpty) continue;
+      book.sessions[key] = session;
+    }
+    return book;
   }
 }
 

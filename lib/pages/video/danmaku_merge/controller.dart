@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:PiliPlus/pages/video/danmaku_merge/model.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/repository.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/session_store.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:get/get.dart';
 
@@ -44,10 +45,18 @@ class DanmakuMergeController {
   DanmakuMergeController({
     required DanmakuTarget initialTarget,
     DanmakuMergeRepository? repository,
+    DanmakuSessionStore? sessionStore,
   }) : _target = initialTarget,
-       repository = repository ?? DanmakuMergeRepository();
+       repository = repository ?? DanmakuMergeRepository(),
+       sessionStore = sessionStore ?? DanmakuSessionStore() {
+    // 目标创建即恢复一轮配置；不 await，原生弹幕加载不受影响（任务 6.2）。
+    _scheduleRestore();
+  }
 
   final DanmakuMergeRepository repository;
+
+  /// 目标会话存储：版本化、应用级单一写入队列、最近 20 个目标 LRU。
+  final DanmakuSessionStore sessionStore;
 
   final SourceLoadStore _store = SourceLoadStore();
 
@@ -61,6 +70,14 @@ class DanmakuMergeController {
   final Map<String, CancelToken> _sourceTokens = <String, CancelToken>{};
   DanmakuPlaybackHost? _host;
   bool _disposed = false;
+
+  /// 已自动恢复过的目标代次：每个 generation 最多一轮，失败不建定时重试。
+  final Set<int> _restoredGenerations = <int>{};
+
+  /// 最近一轮自动恢复任务，便于测试等待其结束（生产不依赖）。
+  Future<void>? _restoreFuture;
+
+  Future<void>? get restoreFuture => _restoreFuture;
 
   DanmakuTarget get target => _target;
 
@@ -127,6 +144,8 @@ class DanmakuMergeController {
     sources.clear();
     _host?.detachAllExternalSources();
     _host?.updateTargetDuration(target.durationMs);
+    // 新目标只恢复它自己的会话；上一个目标的来源集合不参与（任务 6.2）。
+    _scheduleRestore();
   }
 
   /// 目标时长已知后只更新范围并本地重建，不重新下载正文（设计第 14 节）。
@@ -223,6 +242,8 @@ class DanmakuMergeController {
       final latest = sourceById(sourceId) ?? loadingSource;
       final readySource = latest.copyWith(progress: outcome.progress);
       _upsertSource(readySource);
+      // 成功即落盘：只写元数据，正文与进度不入存储（任务 6.1）。
+      _persistSession();
       await _host?.attachExternalSource(
         source: readySource,
         snapshot: snapshot,
@@ -231,6 +252,8 @@ class DanmakuMergeController {
     }
 
     _upsertSource(loadingSource.copyWith(progress: outcome.progress));
+    // 可恢复的失败也要保留配置：下次进入或手动重试仍可恢复（任务 6.2）。
+    if (outcome.isFailure) _persistSession();
     return outcome;
   }
 
@@ -267,6 +290,8 @@ class DanmakuMergeController {
 
     final updated = source.copyWith(offsetMs: offsetMs);
     _upsertSource(updated);
+    // 偏移修改立即入队：队列 FIFO + 修订号保证“保存中再改”不被旧值覆盖。
+    _persistSession();
 
     final snapshot = _store[sourceId];
     if (snapshot == null) return true;
@@ -294,6 +319,7 @@ class DanmakuMergeController {
     _store.remove(sourceId);
     sources.removeWhere((item) => item.cid == source.cid);
     _host?.detachExternalSource(sourceId);
+    _persistSession();
   }
 
   void clearSources() {
@@ -308,6 +334,8 @@ class DanmakuMergeController {
     _store.clear();
     sources.clear();
     _host?.detachAllExternalSources();
+    // 来源为空 → 存储层删除该目标会话，避免清空后又被恢复。
+    _persistSession();
   }
 
   void dispose() {
@@ -325,6 +353,74 @@ class DanmakuMergeController {
     final host = _host;
     _host = null;
     host?.detachAllExternalSources();
+  }
+
+  // ---------------------------------------------------------------- 会话恢复
+
+  /// 每个目标代次最多自动恢复一轮（设计第 14 节）。
+  ///
+  /// 不 await、不建定时器：原生弹幕查询与它并行；失败只留下可重试状态，
+  /// 由用户手动重试或下次进入目标时再恢复。
+  void _scheduleRestore() {
+    if (_disposed) return;
+    final generation = _generation;
+    if (_restoredGenerations.contains(generation)) return;
+    _restoredGenerations.add(generation);
+    _restoreFuture = _restore(generation);
+  }
+
+  Future<void> _restore(int generation) async {
+    final target = _target;
+    final session = sessionStore.read(target);
+    if (session == null || session.sources.isEmpty) return;
+    for (final saved in session.sources) {
+      // 恢复中切目标：后续来源不再启动，已启动的被 generation 门禁拦下。
+      if (_disposed || _generation != generation || _target.cid != target.cid) {
+        return;
+      }
+      if (!saved.hasValidIdentity) continue;
+      // 用户已手动添加/刷新过该来源时以当前来源为准。
+      if (sourceById(saved.sourceId) != null) continue;
+      await addSource(_partFromSaved(saved), offsetMs: saved.offsetMs);
+    }
+  }
+
+  /// 已保存的元数据 → 加载入口；时长来自保存时的分 P，不重新取详情。
+  SourcePartInfo _partFromSaved(DanmakuSource source) => SourcePartInfo(
+    bvid: source.bvid,
+    cid: source.cid,
+    page: (source.partPage ?? 0) > 0 ? source.partPage! : 1,
+    partTitle: source.partTitle ?? source.title,
+    durationSeconds: source.durationSeconds,
+    durationOrigin: source.hasValidDuration
+        ? DurationOrigin.part
+        : DurationOrigin.missing,
+    videoTitle: source.title,
+    aid: source.aid,
+    author: source.author,
+    cover: source.cover,
+    validated: true,
+  );
+
+  /// 只把元数据交给存储；正文、原始分段与运行期进度都不在此处。
+  void _persistSession() {
+    if (_disposed) return;
+    final target = _target;
+    final session = DanmakuTargetSession(
+      targetCid: target.cid,
+      targetBvid: target.bvid,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      sources: List<DanmakuSource>.unmodifiable(sources),
+    );
+    unawaited(_saveSession(session));
+  }
+
+  Future<void> _saveSession(DanmakuTargetSession session) async {
+    try {
+      await sessionStore.save(session);
+    } catch (_) {
+      // 存储失败不影响播放；下次改动会再次写入。
+    }
   }
 
   // ---------------------------------------------------------------- 内部

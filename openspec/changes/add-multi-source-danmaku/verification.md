@@ -6,6 +6,7 @@
 > **第四轮定向移除补探针（2026-12-02）见 §14；探针全部通过。**
 > **任务 1.1～2.5 实现与测试（2026-12-02）见 §16；生产代码已开始。**
 > **任务 3.1～3.6 播放侧实现与测试（2026-12-02）见 §19。**
+> **任务 6.1～6.4 会话存储、自动恢复与来源交互实现与测试（2026-12-02）见 §30；全量 +213 -2（2 例为既有失败）。**
 
 - 仓库：`D:\work\PiliPlus`，分支 `main`，HEAD `217fb54f51f6764176319bbdedab2a7522d75401`（Release 2.2.1，2026-11-14）
 - 本轮范围：仅 0.1～0.4。**生产代码零改动**，未新增依赖，未修改生成的 protobuf。
@@ -2398,3 +2399,206 @@ if (_alignEnabled || _alignDebouncer.isPending) {
 | 5.4 | **勾选** | dispose 前落盘 + 立即关闭重开用例通过；主路径、无效存储、写入失败、开关不持久化均覆盖；真实 Hive 留 7.2 |
 
 **门禁结论：5.1～5.4 通过，5.x 阶段闭合，可以进入第 6 章（6.1 会话存储）。** 进入 6.x 前先记住 29.4 的快速切换来源 flush 边界，不要在 6.1 的单一写入队列里重复实现一套 5.4 存储。
+
+---
+
+## 30. 第十三轮：6.1～6.4 实现与测试（2026-12-02）
+
+### 30.1 范围与改动文件
+
+本轮只做 `tasks.md` 的 6.1～6.4，未进入第 7 章，未做真机验收，未改动 5.4 的 `danmakuPartAlignment` 键结构，未另造第二套 5.4 存储。
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/video/danmaku_merge/model.dart` | 改 | 新增 `DanmakuSessionBook`（version=1、`targets` 映射、`upsert/remove/trim/encode/decode`、逐条校验、最近 20 个目标）+ `DanmakuTargetSession.key` |
+| `lib/pages/video/danmaku_merge/session_store.dart` | 新增 | `DanmakuSessionSink`（读写原语）、`MemoryDanmakuSessionSink`、`LocalCacheDanmakuSessionSink`（键 `danmakuMergeSessions`）、`DanmakuSessionStore`（**应用级静态写入队列** + 修订号 + LRU） |
+| `lib/pages/video/danmaku_merge/controller.dart` | 改 | 注入 `sessionStore`；目标创建/切换时每代次一轮自动恢复；成功/可恢复失败/偏移/移除/清空后落盘；`_partFromSaved` 复用保存的时长与分 P |
+| `lib/pages/video/danmaku_merge/view.dart` | 改 | 面板订阅 `controller.sources`（恢复结果可见）；`_loadDetail` 在替换 `_detail` 前 flush 旧 BV 的顺延输入（§29.4 第 1 条） |
+| `lib/pages/video/widgets/danmaku_interaction.dart` | 新增 | `DanmakuInteractionTarget.of`（来源 CID / 原始 ID / 是否可撤回）、`DanmakuListActions`（屏幕列表操作区，可 widget 测试） |
+| `lib/pages/video/widgets/header_control.dart` | 改 | 屏幕弹幕列表改用 `DanmakuListActions` + 来源副标题；`reportDanmaku` 改 `extra.sourceCid ?? ctr.cid!` |
+| `lib/plugin/pl_player/view/view.dart` | 改 | 点击菜单 `VideoDanmakuActions` 接收 `targetCid`，回调携带解析后的目标；外部条目恢复点赞/举报、隐藏撤回；`itemCount` 随之更新 |
+| `test/pages/video/danmaku_merge/session_store_test.dart` | 新增 | 11 例（书结构/校验/LRU/只存元数据/全局队列） |
+| `test/pages/video/danmaku_merge/session_restore_test.dart` | 新增 | 8 例（重进、切 P、部分失败、切目标、无定时重试、原生不阻塞、面板可见） |
+| `test/pages/video/danmaku_merge/external_render_fields_test.dart` | 新增 | 1 例（画面层字段透传、正文不变、原生为 null） |
+| `test/pages/video/danmaku_merge/panel_alignment_test.dart` | 改 | +1 例（350ms 内切来源仍落盘旧 BV） |
+| `test/plugin/pl_player/video_danmaku_actions_test.dart` | 改 | 重写为 9 例（外部点赞/举报用来源 CID；仅复制+点赞时无撤回；原生回退目标 CID） |
+| `test/plugin/pl_player/danmaku_interaction_test.dart` | 新增 | 5 例（解析器 2 + 屏幕列表操作区 3） |
+
+未改动：`lib/pages/danmaku/**`（含 3.2 已加字段的 `danmaku_model.dart`）、`repository.dart`、`screen_removal.dart`、`pubspec.*`、protobuf、`canvas_danmaku`、第 7 章文件。
+
+### 30.2 6.1 会话存储
+
+**结构**（一个键，不新增 box）：
+
+```json
+{"version":1,"targets":{"BV1target:100":{"version":1,"targetBvid":"BV1target",
+ "targetCid":100,"updatedAt":1700000000123,"sources":[{...元数据...}]}}}
+```
+
+- 每个来源只写 `sourceId/bvid/cid/aid/title/partTitle/partPage/author/cover/offsetMs/durationSeconds`；`progress/status/loadedSegments/loadedCount/rawSegments` 由 `DanmakuSource.toJson` 结构性排除，弹幕正文从不进入该路径。
+- 键 = `'${targetBvid ?? ''}:$targetCid'`，同 BV 不同 CID 天然隔离；解码时校验 `session.key == 存储键`，不一致按损坏条目跳过。
+- 损坏隔离分三层：整本 JSON/版本不可用 → 返回空书；单条目标不可解析/版本不符/缺 CID → 跳过该条；单条来源不可解析 → 只丢该来源。
+- LRU：`trim()` 按 `updatedAt` 降序（同时间按 key 升序保证确定）保留最近 20 个。
+- 来源清空 → `upsert` 直接删除该目标键，因此“清空后被恢复”不可能发生。
+
+**应用级写入队列**（设计 §14 要求，不是实例内串行）：
+
+```dart
+static Future<void> _tail = Future<void>.value();   // 所有 DanmakuSessionStore 实例共享
+static int _issued = 0, _applied = 0;               // 入队序号 / 已落盘序号
+
+Future<void> _enqueue(void Function(DanmakuSessionBook) mutate) {
+  final revision = ++_issued;
+  final task = _tail.then((_) async {
+    if (revision < _applied) return;                 // 迟到快照不得覆盖新值
+    final book = _sink.read();                       // 读-改-写全部在队列内
+    mutate(book); book.trim(maxTargets);
+    await _sink.write(book);
+    if (revision > _applied) _applied = revision;
+  });
+  _tail = task;                                      // 任务内部吞异常，链条不断
+  return task;
+}
+```
+
+- 读失败（Hive 不可用）直接跳过写入，避免把整本会话抹成空。
+- 写失败只影响下次恢复，不阻塞合并与播放。
+
+**5.4 边界**：`_loadDetail` 成功分支在 `_detail = response` **之前**，若旧 `detail.bvid` 与新来源不同且（顺延面板开着或去抖待触发），先 `_persistAlignment()` 写回旧 BV；随后 `_resetAlignmentFor` 取消旧去抖。仍是 5.4 那一个 `danmakuPartAlignment` 键，没有第二套存储。
+
+### 30.3 6.2 自动恢复
+
+- `DanmakuMergeController` 构造与 `switchTarget` 都调用 `_scheduleRestore()`：每个 generation 只记录一次，读会话后**逐来源顺序** `addSource(part, offsetMs: saved.offsetMs)`。
+- 恢复不 `await`、不建定时器：原生 `queryDmSegment`/`handleDanmaku` 与它并行（用例直接断言恢复 pending 时原生桶已入库）。
+- 时长取保存时的分 P 时长，**不重新请求详情**；缺时长则走既有的“来源缺少有效时长”失败。
+- 失败只写回“可重试”状态并保留配置；不重试、不排队，只有手动 `addSource` 或下次进入时再来一轮。
+- 恢复中切目标：`_restore` 每轮检查 generation + target.cid，`addSource` 内部另有 generation/revision/CID 三重门禁，迟到结果按 `cancelled` 丢弃。
+- 面板此前不订阅 `sources`（§22.4 第 4 条、§29.4 第 4 条），本轮改为订阅 `controller.sources` 的 stream，恢复完成/切目标清空都会重绘；`_emitSources` 回调语义未变。
+
+### 30.4 6.3 / 6.4 来源字段与交互
+
+- 6.3：画面层（`pages/danmaku/view.dart`，3.2 已接）继续以 `sourceRef` 填 `sourceId/sourceCid/sourceTitle`，正文直接使用 `e.content`；本轮新增用例固定“原文（含空格与 HTML 片段）不被改写、原生三字段为 null”。屏幕弹幕列表新增来源副标题 `来源：<sourceTitle>`（无标题时显示来源 CID），正文仍是原文。
+- 6.4：`DanmakuInteractionTarget.of(extra, targetCid)` 统一解析：`cid = extra.sourceCid ?? targetCid`、`id = extra.id`（服务器原始 ID，不加前缀）、`canRecall = !isExternal`。点击菜单与屏幕列表都经它写请求；`reportDanmaku` 内部改为 `extra.sourceCid ?? ctr.cid!`。
+- 外部条目：点赞 + 复制 + 举报；**撤回一律不显示**（自己发送的外部条目既不显示撤回也不显示举报，与原生“不举报自己”一致）；`VideoDanmakuActions.itemCount` 相应变为“自己发送的外部条目 2 格”。
+- 全部写操作只经注入回调（mock）断言参数，不调用真实点赞/举报/撤回接口。
+
+### 30.5 新增/修改用例
+
+| 文件 | 用例 | 断言要点 |
+|---|---|---|
+| session_store_test | `an unreadable payload degrades to an empty book` | 非 JSON / 非 Map / 缺 version / version=2 → 空书 |
+| session_store_test | `a corrupt entry never blocks the other sessions` | 5 条里 4 条损坏（非 Map、cid=0、version=9、键与内容不一致），仅合法条目留下 |
+| session_store_test | `a corrupt source inside a session is dropped alone` | 4 条来源 3 条非法，仅 cid=200 留下，会话本身保留 |
+| session_store_test | `the same bv with two cids stays isolated` | 同 BV 两个 CID 各自独立，删一个不影响另一个 |
+| session_store_test | `an empty source list removes the target instead of storing it` | 清空 → 删除键 |
+| session_store_test | `only the 20 most recent targets survive` | 25 → 20，最旧 5 个被淘汰 |
+| session_store_test | `encoding carries metadata only, never progress or bodies` | 编码串无 `progress/loadedSegments/loadedCount/rawSegments/content/status` |
+| session_store_test | `two controllers writing at once lose nothing` | **两个不同 store 实例**共享同一 sink，两个目标都留下 |
+| session_store_test | `an offset change during a save is not overwritten by the old value` | 写入被挂起时改偏移，最终存 2000 而不是 1000 |
+| session_store_test | `clearing sources deletes the stored session` | 控制器 `clearSources` → 存储键消失 |
+| session_store_test | `a failing sink never breaks the queue` | 首次写抛错后队列仍可用，后续写入成功 |
+| session_restore_test | `the same target restores its sources and offsets` | 按 200/300 顺序各请求一次，偏移 2000 / -1000 恢复，均 ready |
+| session_restore_test | `switching to another part of the same bv restores only its own session` | 100 → 101 只恢复 101 的 300，`sourceByCid(200)` 为 null |
+| session_restore_test | `a target without a session makes no request at all` | 无会话零请求 |
+| session_restore_test | `a partially failed restore isolates the failing source` | 200 ready、300 failed、400 ready；失败配置仍保留 |
+| session_restore_test | `a failed restore never retries on a timer` | 失败后 300ms 内请求数不变；手动重试才 +1 |
+| session_restore_test | `a restore result is dropped when the target switched` | 切目标后旧结果不提交，`snapshotOf` 为 null，新目标无请求 |
+| session_restore_test | `native danmaku loading is not blocked by the restore` | 恢复 pending 时原生 `handleDanmaku` 已入库；恢复后外部 1 条、原生仍 1 条 |
+| session_restore_test | `the panel shows sources restored in the background` | 加载中卡片可见 → 恢复后文案变“已就绪”（订阅生效） |
+| external_render_fields_test | `external items keep source metadata and the original text` | 正文 `" <b>原文&nbsp;保留</b> "` 原样；外部三字段齐全；原生三字段 null |
+| panel_alignment_test | `a source switch inside the debounce still saves the old bv` | 100ms 未落盘 → 切来源后旧 BV 存到 `24:00`，新 BV 无条目 |
+| video_danmaku_actions_test | 9 例 | 外部点赞/举报传 `cid=200, id=7`；外部自己发送只有点赞+复制；原生撤回/举报传目标 CID；`itemCount` 3/2/3/4 |
+| danmaku_interaction_test | 5 例 | 解析器 2 例（来源/目标 CID、canRecall、sourceTitle）；屏幕列表 3 例（外部用来源 CID、外部自己发送无撤回无举报、原生回退目标 CID） |
+
+### 30.6 变异验证（证明用例有牙）
+
+| 变异 | 期望失败用例 | 实测 |
+|---|---|---|
+| 写入队列从 `static` 改为实例字段 | `two controllers writing at once lose nothing` | **失败**：`Expected: {BV1a:100, BV1b:101} / Actual: {BV1b:101}`（旧写覆盖新写） |
+| 去掉 `applyOffset` 里的 `_persistSession()` | `an offset change during a save is not overwritten by the old value` | **失败**：`writeCount` 只有 1 |
+| 去掉 `_loadDetail` 的旧 BV flush | `a source switch inside the debounce still saves the old bv` | **失败**：旧 BV `totalLength` 为 null |
+| 面板不订阅 `sources` | `the panel shows sources restored in the background` | **失败**：恢复后找不到“已就绪” |
+
+变异后均已恢复实现并复跑（见 30.7）。
+
+### 30.7 命令与真实结果
+
+```text
+# 1) 多源目录
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge -r compact
+# 00:19 +154: All tests passed!            （基线 133，本轮 +21）
+
+# 2) 播放器交互目录
+D:/dev/flutter/bin/flutter.bat test --no-pub test/plugin/pl_player -r compact
+# 00:10 +14: All tests passed!             （基线 7，本轮 +7）
+
+# 3) 全量相关
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages test/utils test/plugin -r compact
+# 00:20 +213 -2: Some tests failed.
+# -2 仍是既有 deleted_account_test.dart（GStorage.setting 未初始化），与 §28.6 基线同一对
+
+# 4) 静态分析
+D:/dev/flutter/bin/flutter.bat analyze --no-pub
+# 38 issues found.（0 error / 0 warning，与基线 38 持平；本轮 5 条新增 lint 已清理）
+
+# 5) 格式
+D:/dev/flutter/bin/dart format --output=none --set-exit-if-changed
+  lib/pages/video/danmaku_merge lib/pages/video/widgets/danmaku_interaction.dart
+  lib/pages/video/widgets/header_control.dart lib/plugin/pl_player/view/view.dart
+  test/pages/video/danmaku_merge test/plugin/pl_player
+# Formatted 26 files (0 changed)
+
+# 6) OpenSpec
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+# Change 'add-multi-source-danmaku' is valid
+```
+
+| 项目 | 上一轮 | 本轮 | 说明 |
+|---|---|---|---|
+| `danmaku_merge` 目录 | +133 | **+154** | +11 会话存储、+8 恢复、+1 渲染字段、+1 切来源 flush |
+| `test/plugin/pl_player` | +7 | **+14** | 动作集重写 +2、屏幕列表 +5 |
+| 全量 `test/pages test/utils test/plugin` | +185 -2 | **+213 -2** | 213 = 185 + 28；`-2` 为同一对既有失败 |
+| analyze | 38 / 0 | 38 / 0 | 无新增 |
+| format | 17 / 0 | 26 / 0 | 覆盖新增文件 |
+| OpenSpec | valid | valid | §30 已写入 |
+
+`git status` 仅本轮允许文件（见 30.1）与既有 5.x/文档改动；未改 `pubspec.*`、protobuf、`canvas_danmaku`、播放核心或 repository；全程 `--no-pub`，测试无网络请求（点赞/举报/撤回只用注入回调）。
+
+### 30.8 本轮失败与修正（保留）
+
+1. **面板订阅 API 用错**：`RxList.addListener` 接受的是 `GetStream`，首版按 `VoidCallback` 写导致 2 个编译错误；改为 `sources.listen((_) => setState(...))` + `StreamSubscription` 取消。
+2. **恢复用例把顺序请求当成并发**：`_restore` 逐来源顺序 `addSource`，首次断言 `cids == [200, 300]` 时第二个请求还没发出；改为先断言 `[200]`、`complete` 后再断言 `[200, 300]`。
+3. **在 widget 测试的 fake async 区里 await 全局写入链挂死**：`DanmakuSessionStore._tail` 是静态链，前序 `test()` 在根 zone 完成过它；在 `testWidgets` 里 await 这条链的微任务不会被推进，测试卡住 6 分钟无失败输出。改为**直接预置 `MemoryDanmakuSessionSink` 的初始内容**，绕过队列。
+4. **加载卡片是无限动画**：含 `loading` 来源时 `pumpAndSettle` 永不收敛；改为固定时长 `pump` 并断言“恢复前后文案变化”。
+5. **落盘是 fire-and-forget**：断言存储前必须先让队列跑完，否则读到上一条状态；补 `await Future.delayed(20ms)`。
+6. **`flutter pub deps --no-dev` 改写了 `.dart_tool/package_config.json`**：把 material_ui 指到 `hosted/pub.dev`，而本地打过补丁的副本在 `hosted/pub.flutter-io.cn`，导致 `mini_scaffold.dart` 报 `Type 'StandardBottomSheet' not found`、14 个测试文件加载失败。**`pubspec.lock` 未被改写**（`git status` 干净）。修复方式：把 `package_config.json` 的 219 条 `pub.dev` 路径改回镜像路径（逐条校验目录存在，全部命中），复跑 `pl_danmaku_controller_test` + `pl_plugin` 32 例通过、全量回到 +213 -2。该文件是本地构建产物，未进仓库；后续不再对该仓库执行任何 pub 子命令。
+
+### 30.9 偏差与限制
+
+| 项 | 说明 |
+|---|---|
+| `LocalCacheDanmakuSessionSink` 真实 Hive 读写未自动化 | 与 5.4 同一限制：真实 `put/get`、真实 LRU 淘汰与进程重建留 7.2；本轮证据是 codec + Memory sink + 注入失败 sink + 全局队列。 |
+| LRU 只在写入时裁剪 | 读取不重排也不裁剪，避免“打开页面就写存储”；`updatedAt` 用设备本地时间，时钟回拨会让 LRU 顺序失真（不影响恢复正确性）。 |
+| 恢复是顺序的 | 与批量加载一致，逐来源 `addSource`；多来源大视频的恢复总时长未做并行优化（7.3 压力项）。 |
+| 失败配置会保留并每次进入重试一次 | 这是“下次进入再恢复”的实现方式；仍无定时器、无无界重试（用例固定 300ms 内零新请求）。 |
+| `_restoredGenerations` 不回收 | 每个目标代次存一个 int，随页面实例销毁释放；长会话（同页切换上百次分 P）内存可忽略但未清理。 |
+| 外部“自己发送”不显示举报 | 规格只要求隐藏撤回、复制与其他允许操作可用；本轮选择与原生一致（自己不举报自己），未新增“举报自己的外部弹幕”。 |
+| 屏幕列表来源文案未经完整 widget 测试 | `HeaderControl._buildDanmakuList` 依赖 `PlPlayerController`（`Pref/Hive`）无法构造；已抽出 `DanmakuListActions` 覆盖 CID/撤回决策，副标题只在代码层接入。 |
+| `reportDanmaku` 的 CID 回退只有代码证据 | 该函数直接调 `DanmakuHttp`，为避免真实写接口未做自动化；表达式与 `DanmakuInteractionTarget.of` 一致（`extra.sourceCid ?? ctr.cid!`），已由后者用例固定语义。 |
+| 未验证 | 真机自动恢复与重进、真实 `localCache` 写入/淘汰、PiP 下恢复与重新附着、跨视频弹幕（7.2/7.3）。 |
+
+### 30.10 勾选建议与门禁结论
+
+| 任务 | 建议 | 代码证据 | 测试证据 |
+|---|---|---|---|
+| 6.1 | **建议勾选** | `session_store.dart` 全局静态队列 + 修订号 + LRU；`model.dart` `DanmakuSessionBook` 版本化与逐条校验；`controller.dart` 五处落盘；`view.dart` 旧 BV flush | 11 例存储 + 1 例 5.4 边界；4 项变异（实例队列/缺偏移落盘/缺 flush/不订阅）全部被抓 |
+| 6.2 | **建议勾选** | `controller.dart` `_scheduleRestore/_restore/_partFromSaved`；`view.dart` 订阅 `sources` | 8 例（重进、切 P、无会话、部分失败、无定时重试、切目标丢弃、原生不阻塞、面板可见） |
+| 6.3 | **建议勾选** | `danmaku_interaction.dart` + `header_control.dart` 列表副标题；画面层沿用 3.2 | 1 例渲染字段 + 3 例屏幕列表 |
+| 6.4 | **建议勾选** | `DanmakuInteractionTarget`、`VideoDanmakuActions` 重构、`reportDanmaku` 来源 CID 回退 | 9 例动作集 + 5 例交互（全部 mock，无真实写接口） |
+
+**门禁结论：6.1～6.4 的代码与自动化证据齐备，未发现阻塞问题；`analyze` 0 error/0 warning、格式 0 变更、OpenSpec valid、全量仅剩基线那 2 例既有失败。** 是否最终勾选仍需独立评审核对；第 7 章（真机、压力、场景矩阵）尚未开始，`LocalCacheDanmakuSessionSink` 真实读写与 PiP/真机恢复仍标为未验证。
+
+进入 7.x 前建议先做的两件事：
+
+1. 在真机上确认“退出应用→重进同一 CID”能恢复来源与偏移，并确认同 BV 另一 P 不会串配置（30.9 未验证项）。
+2. 7.3 压力项补“多来源恢复”的时长与内存观测：当前恢复是顺序的，来源多时会明显长于批量并发加载。
