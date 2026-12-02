@@ -152,3 +152,6 @@ dist
 test*
 !/test/
 !/test/**
+
+# WorkBuddy agent workspace data (local tooling state, not part of the app)
+.workbuddy/
