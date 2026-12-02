@@ -3,6 +3,7 @@ import 'package:PiliPlus/grpc/grpc_req.dart';
 import 'package:PiliPlus/grpc/url.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
+import 'package:dio/dio.dart';
 import 'package:fixnum/fixnum.dart';
 
 abstract final class DmGrpc {
@@ -10,6 +11,7 @@ abstract final class DmGrpc {
     required int cid,
     required int segmentIndex,
     int type = 1,
+    CancelToken? cancelToken,
   }) {
     return GrpcReq.request(
       GrpcUrl.dmSegMobile,
@@ -20,6 +22,7 @@ abstract final class DmGrpc {
       ),
       DmSegMobileReply.fromBuffer,
       isolate: true,
+      cancelToken: cancelToken,
     );
   }
 

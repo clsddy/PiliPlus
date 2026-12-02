@@ -5,6 +5,7 @@ import 'package:PiliPlus/grpc/bilibili/rpc.pb.dart';
 import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/http/loading_state.dart';
+import 'package:PiliPlus/utils/accounts/account_manager/account_mgr.dart';
 import 'package:archive/archive.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, compute;
@@ -56,13 +57,56 @@ abstract final class GrpcReq {
     GeneratedMessage request,
     T Function(Uint8List) grpcParser, {
     bool isolate = false,
+    CancelToken? cancelToken,
   }) async {
-    final response = await Request().post<Uint8List>(
-      HttpString.appBaseUrl + url,
-      data: compressProtobuf(request.writeToBuffer()),
-      options: options,
-    );
+    if (cancelToken == null) {
+      final response = await Request().post<Uint8List>(
+        HttpString.appBaseUrl + url,
+        data: compressProtobuf(request.writeToBuffer()),
+        options: options,
+      );
+      return await _handleResponse(
+        response,
+        isolate: isolate,
+        grpcParser: grpcParser,
+      );
+    }
 
+    // Ensure the shared Dio is initialized, then use it directly so a
+    // cancelled request does not enter Request.post's error toast path.
+    Request();
+    try {
+      final response = await Request.dio.post<Uint8List>(
+        HttpString.appBaseUrl + url,
+        data: compressProtobuf(request.writeToBuffer()),
+        options: options,
+        cancelToken: cancelToken,
+      );
+      return await _handleResponse(
+        response,
+        isolate: isolate,
+        grpcParser: grpcParser,
+      );
+    } on DioException catch (e) {
+      final cancelled =
+          cancelToken.isCancelled || e.type == DioExceptionType.cancel;
+      if (!cancelled) {
+        // Preserve the existing visible error toast for real failures. A
+        // toast-layer failure must not turn a real request error into an
+        // unhandled exception.
+        try {
+          AccountManager.toast(e);
+        } catch (_) {}
+      }
+      return Error(await AccountManager.dioError(e));
+    }
+  }
+
+  static Future<LoadingState<T>> _handleResponse<T extends GeneratedMessage>(
+    Response response, {
+    required bool isolate,
+    required T Function(Uint8List) grpcParser,
+  }) async {
     if (response.data case final Map map) {
       return Error(map['message']);
     }
@@ -70,9 +114,10 @@ abstract final class GrpcReq {
     if (response.headers.value('Grpc-Status') == '0') {
       final data = response.data;
       if (data is Uint8List) {
-        return isolate && data.length > _isolateSize
-            ? compute(_parse, (data, grpcParser))
-            : _parse((data, grpcParser));
+        if (isolate && data.length > _isolateSize) {
+          return await compute(_parse, (data, grpcParser));
+        }
+        return _parse((data, grpcParser));
       } else {
         return Error('grpc: ${data.runtimeType} is not Uint8List');
       }
