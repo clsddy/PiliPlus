@@ -472,7 +472,7 @@ All tests passed
 - 独立评审结论：未开始
 - 用户 UAT：未开始
 - 验收日期：—
-- 最终状态：**4.5 已完成，5.x 未开始**（截至 §25：0.1～0.4、1.1～2.5、3.1～3.6、4.1～4.5 已勾选；任务 5～7 未开始）
+- 最终状态：**5.x 已完成，6.x 未开始**（截至 §29：0.1～0.4、1.1～2.5、3.1～3.6、4.1～4.5、5.1～5.4 已勾选；6～7 未开始）
 
 ---
 
@@ -1940,3 +1940,461 @@ D:/dev/flutter/bin/cache/dart-sdk/bin/dart.exe format --output=none --set-exit-i
 5. 真机入口、PiP/全屏、真实网络与 `-412` 仍按 7.2/7.3 未验证。
 
 **门禁结论：4.5 通过，跨目标批量缺陷闭合；可以进入 5.1～5.4。5.x 若要写入非整秒偏移，先修 `_OffsetEditor` 的 `~/1000` 截断。**
+
+---
+
+## 26. 任务 5.1～5.4 多分 P 有效时长顺延（2026-12-02）
+
+### 26.1 背景与范围
+
+本轮只做 `tasks.md` 的 5.1～5.4（多分 P 有效时长顺延），未进入第 6 章。开始前确认设计第 14 节与两份规格之间没有冲突：顺延控件在“分 P 数 > 1”时出现、开关默认关闭、`mm:ss` 分秒必须 0…59、B 站片长只作对照、逐 P 有效时长不跨会话。
+
+实际修改/新增文件（`git status` 全部内容）：
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/video/danmaku_merge/part_alignment.dart` | 新增 | `PartAlignmentParser`（解析）、`PartAlignment.compute`（优先级 + 累计）、`AlignmentDebouncer`（350ms 去抖）、`PartAlignmentDraft` / `PartAlignmentStore` / `MemoryPartAlignmentStore` / `PartAlignmentCodec`（窄存储接口、内存实现与编解码） |
+| `lib/pages/video/danmaku_merge/view.dart` | 修改 | 顺延面板与预览、开启/关闭语义、去抖重算、偏移写回、`_resetAlignmentFor` 回填与会话重置、`_LocalCachePartAlignmentStore`；`_OffsetEditor` 改为毫秒精度显示/回填/解析 |
+| `test/pages/video/danmaku_merge/part_alignment_test.dart` | 新增 | 5.1/5.2/去抖/编解码 25 例 |
+| `test/pages/video/danmaku_merge/panel_alignment_test.dart` | 新增 | 5.3/5.4 widget 14 例 |
+| `test/pages/video/danmaku_merge/panel_harness.dart` | 修改 | `pumpPanel` 增加可选 `alignmentStore` 注入 |
+
+未改动：`lib/pages/danmaku/**`、`danmaku_merge/{controller,repository,screen_removal,model}.dart`、`pubspec.*`、protobuf、`canvas_danmaku`、第 6 章相关文件。
+
+### 26.2 5.1 解析（代码与边界）
+
+- 先 `trim`，再只接受三种形状：`^\d+$`、`^\d+:\d+$`、`^\d+:\d+:\d+$`（`\d+` 不允许空段，因此 `1:`、`:30`、`1::2` 天然无效）。
+- `mm:ss` 校验秒 ∈ 0…59；`hh:mm:ss` 校验分、秒 ∈ 0…59；小时不限但受溢出上限约束。
+- 溢出分三层：`int.tryParse` 超出 64 位返回 null；小时 > `maxSeconds ~/ 3600` 直接无效；总秒 > `maxSeconds`（9223372036854775，保证 ×1000 仍在 int64 内）无效。**不做**任何 `pow` 进位或补零推断。
+- 负数（`-5`）、小数（`1.5`）、`+5`、含空格（`1 2`）、`0x10`、`abc` 全部返回 null；`isInvalid()` 只对“有输入且解析失败”为真，空输入表示“未填写”而非无效。
+- `0` 可被解析为 0 秒，但“有效时长”要求 > 0，因此 0 不会参与累计，也不会被当成伪造的有效值。
+
+### 26.3 5.2 优先级与累计
+
+`PartAlignment.compute` 按 `page` 升序（同 page 按原下标稳定）遍历：
+
+1. 每 P 有效时长按 `等长 > 逐 P > 总时长均分` 取第一个 > 0 的候选；均分使用 `total ~/ 分 P 总数`（整数向下取整，不四舍五入，与“候选值”语义一致）。
+2. 只有“已勾选且有效”的分 P 参与：第一个这样的分 P 偏移 0，之后累加此前所有符合条件的有效时长。
+3. 累计前检查 `effective > maxSeconds - running`，溢出时该分 P 之后不再给偏移（`offsetSeconds == null`）并置 `hasOverflow`，避免回绕成错误的小数值。
+4. 每次计算都从当前输入重新得出，`offsetsMs` 是计算结果而非增量；`AlignedPart.bilibiliDurationSeconds` 只用于展示，`compute` 内不读取。
+
+### 26.4 5.3 UI 与写回
+
+- 只有 `detail.parts.length > 1` 才渲染 `dm-align-panel`；单分 P 来源不显示开关，普通偏移照旧。
+- 开关默认关闭且不持久化；开启时立即算一次，关闭时取消待触发计算、隐藏输入与预览、恢复普通偏移编辑（已写回的偏移保留为用户当前值，不再自动重算）。
+- 时长输入（等长/本集/逐 P）走 `AlignmentDebouncer`（350ms）；勾选变化属于离散操作，立即重算，不等去抖。
+- 写回：每个 `offsetSeconds != null` 的已选分 P 写入 `_pendingOffsetMs[cid] = offsetSeconds * 1000`；上次写过但本次失效的分 P 归零（`_alignManagedCids` 差集），因此不会残留旧的 420 秒。
+- 预览：每行展示 `有效 xx:xx` 与 `顺延 xx:xx · 片长 xx:xx`，片长与有效时长并列，符合“片长仅作对照”。
+- 提示：无任何可用输入 → “可填写本集有效时长、每 P 等长或逐 P 有效时长”；已选合计与本集相差 > 2 秒 → 不一致提示（差 2 秒不提示，差 3 秒提示；按规格字面判定，未勾选任何分 P 时合计为 0 也提示）；累计溢出 → 单独提示。
+- 面板 `dispose` 里 `AlignmentDebouncer.dispose()` + 定时器清零，配合 `mounted` 检查保证关闭后不重算。
+- `_OffsetEditor` 修复：`_offsetText` 按毫秒取余展示（1500 → `1.5`、1250 → `1.25`），`_parseMs` 接受最多三位小数、拒绝多余小数点；`didUpdateWidget` 改为比较毫秒，不再用 `~/1000` 截断显示或回填。
+
+### 26.5 5.4 存储边界
+
+- 新键 `danmakuPartAlignment`（`GStorage.localCache`），结构 `{"version":1,"entries":{"<bvid>":{"equal":..,"total":..}}}`；不含 `SourcePartInfo`、来源 CID、弹幕正文、进度或开关状态。
+- 只写“可解析且 > 0”的两项；两项都为空时删除该 BV 条目。写入时机为去抖计算后与关闭开关时；读取在 `_loadDetail` 成功时（仅多分 P 来源）。
+- 逐 P 有效时长只存在于 `_alignPartControllers`（当前面板会话），不进入存储；切换来源详情时清空但复用同 CID 的控制器（不在同一帧 dispose 仍挂载的 `TextEditingController`）。
+- 读取端再做一次 `_usableAlignmentText` 校验，因此存储里的 `1:60`、`abc` 只会被忽略，不会回填。
+- 写入失败在两个层次被吞掉（编解码/`put` 的 try-catch、调用处 `_writeAlignmentDraft` 的 try-catch），计算与合并继续可用。
+- 单键最多保留 50 个来源（最近写入优先），避免窄存储无界增长；LRU/会话写入队列仍属 6.1，未在本轮实现。
+
+### 26.6 测试用例与断言
+
+`part_alignment_test.dart`（25 例）：
+
+| 组 | 用例 | 关键断言 |
+|---|---|---|
+| 5.1 | accepts integer seconds, mm:ss and hh:mm:ss | `420→420`、`7:00→420`、`1:02:03→3723`、` 7:00 →420`、`\t24:00\n→1440`、`0→0`、`1:2→62` |
+| 5.1 | rejects negative, decimal, extra colon and missing segments | 17 种非法文本（含 `-5`、`1.5`、`1:60`、`1:2:60`、`1:2:3:4`、`1:`、`:30`、`1::2`、`+5`）全部 `isNull` |
+| 5.1 | rejects millisecond and hour overflow | `9223372036854775` 合法、`...776` 无效、`2562047788016:00:00` 无效、超长数字无效 |
+| 5.1 | empty text is not invalid | `''`/`'   '` 非无效、`0` 非无效、`1:60` 无效 |
+| 5.2 | P1/P2/P4 offsets are 0, 420 and 840 | 结果按 page 排序、未选 P3 无偏移、`offsetsMs` 为毫秒 |
+| 5.2 | cancelling P2 lowers P4 to 420 | P2 无偏移但仍有有效时长、合计 420+180 |
+| 5.2 | selected first part without duration | P1 无有效值且无偏移、P2 偏移 0 |
+| 5.2 | equal length wins over per-part and total average | 四 P 全 420、origin 均为 `equalLength`、偏移 0/420/840/1260 |
+| 5.2 | non-divisible total splits with integer average | `00:07` / 4 → 每 P 1 秒（向下取整） |
+| 5.2 | only the total is filled | 24:00 / 4 → 360，偏移 0/360/720/1080 |
+| 5.2 | per-part values stay without equal length | 前三 P 用均分 360、P4 用 180 且 origin 为 `perPart` |
+| 5.2 | invalid per-part input is never treated as zero | `1:60` 的 P1 无有效值、无偏移，P2 偏移 0 |
+| 5.2 | recomputing never stacks the previous result | 7:00 → 420；改 6:00 → 360；同输入重复计算一致 |
+| 5.2 | bilibili part duration never becomes effective | 只有片长时全部无有效值、`offsetsMs` 为空；换片长结果不变 |
+| 5.2 | unselected parts never receive an offset | 只写 201/203 |
+| 5.2 | total inconsistency beyond two seconds | 差 0/2 秒不提示、差 3 秒与 840 vs 1440 提示；无总时长不提示；填了总时长但未勾选任何分 P（合计 0）也算不一致 |
+| 5.2 | hasUsableInput reflects any usable value | `0`、`abc` 不算可用；等长/总时长/逐 P 任一可用即为真 |
+| 5.2 | cumulative overflow stops further offsets | 第二个 P 偏移仍为 maxSeconds，第三个为 null，`offsetsMs` 只含前两个 |
+| 5.3 | five rapid changes only run once | 5 次 `schedule`（每次 50ms）后 `runs == 0`，再 350ms 后 `runs == 1` |
+| 5.3 | cancel drops the pending run | 100ms 后 `cancel`，再 400ms `runs == 0` |
+| 5.4 | round trips equal length and total per BV | 两个 BV 分别读回各自两项 |
+| 5.4 | invalid or foreign payloads decode to empty | null / 非 JSON / 数组 / version 2 / entries 非 Map |
+| 5.4 | bad entries and invalid values are isolated | `1:60`、`abc`、空 key、数值型字段被逐条丢弃，有效条目保留 |
+| 5.4 | an empty draft removes the entry | 写入空 draft 后条目消失 |
+| 5.4 | payload carries no metadata or body text | 序列化结果不含 `cid`/`content`/`progress`；`maxEntries == 50` |
+
+`panel_alignment_test.dart`（14 例）：
+
+| 组 | 用例 | 关键断言 |
+|---|---|---|
+| 5.3 | a single part source never shows the panel | 无 `dm-align-panel`/`dm-align-toggle`，普通偏移仍存在 |
+| 5.3 | multi part sources default to alignment off | 面板存在、开关 false、无输入框；开启后等长/本集/三个逐 P 输入出现、提示填写方式；勾选 P2 后偏移仍为 0 |
+| 5.3 | typing the total only computes once after 350ms | 输入 `2`/`24`/`24:`/`24:0` 期间偏移保持 0；`24:00` 后 100ms 仍为 0；350ms 后 P1/P2/P3 = 0/480/960，预览 `有效 08:00`、`顺延 16:00 · 片长 30:00`，提示消失 |
+| 5.3 | recomputing replaces the previous offsets | 等长 7:00 → 420；改 6:00 → 360/720（不是 780） |
+| 5.3 | deselecting a part recomputes immediately | 取消 P2 后不等待 350ms，P3 由 840 立刻变 420 |
+| 5.3 | an inconsistent total is reported but keeps the result | 出现“相差超过 2 秒”，P2 仍写回 420 |
+| 5.3 | invalid text is marked invalid and never counted | `1:60` 显示“无法解析”、提示填写方式、有效值为 `—`、偏移保持 0 |
+| 5.3 | turning the switch off hides inputs and stops recomputing | 输入框与逐 P 行消失、`dm-align-off` 出现、手动改偏移为 9 后不被覆盖 |
+| 5.3 | closing the panel cancels the pending computation | 100ms 后关闭面板、再推进 400ms 无异常（无迟到 setState） |
+| 5.3 | the offset editor keeps millisecond precision | 1500ms 显示 `1.5`；输入 `2.5` → 2500ms 且显示仍为 `2.5`；`1.25` → 1250 且显示 `1.25`；`1.2.5` 不写回 |
+| 5.4 | reopening the same BV restores equal and total only | 存储只有 `{equal:7:00,total:24:00}`；重开后开关仍为 false，回填两项，逐 P 输入为空 |
+| 5.4 | searching another source starts a fresh edit session | 换来源后开关关闭、逐 P/等长/本集输入为空、存储仍只有旧 BV、无异常 |
+| 5.4 | invalid stored values are ignored | 存储里 `1:60` 被忽略（等长为空）、`24:00` 正常回填 |
+| 5.4 | a storage failure still computes and merges | 写入抛错时仍写回 720 秒、不抛异常、合并请求照发且来源偏移为 `[0, 720000]` 毫秒 |
+
+### 26.7 变异验证（证明测试有牙）
+
+| 变异 | 结果 |
+|---|---|
+| `AlignmentDebouncer` 默认延迟改为 0ms | `typing the total only computes once after 350ms` 失败（输入期间就写回偏移） |
+| `_offsetText` 恢复 `~/1000` 截断 | `the offset editor keeps millisecond precision` 失败（`Expected '2.5' / Actual '1.5'`） |
+| `compute` 把逐 P 提到等长之前 | `equal length wins over per-part and total average` 失败 |
+
+三次变异后均已恢复实现并重跑（见 26.8）。
+
+### 26.8 命令与真实结果
+
+```text
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge -r compact
+# 00:14 +128: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages test/utils test/plugin -r compact
+# 00:17 +180 -2: Some tests failed.
+# 2 例仍是既有 test/utils/accounts/deleted_account_test.dart（GStorage.setting 未初始化）
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub
+# 38 issues found.（0 error；与 0.1 基线一致，本轮 0 新增）
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub lib/pages/video/danmaku_merge test/pages/video/danmaku_merge
+# No issues found!
+
+D:/dev/flutter/bin/cache/dart-sdk/bin/dart.exe format --output=none --set-exit-if-changed \
+  lib/pages/video/danmaku_merge test/pages/video/danmaku_merge
+# Formatted 17 files (0 changed)
+
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+# Change 'add-multi-source-danmaku' is valid
+```
+
+| 项目 | 结果 |
+|---|---|
+| `danmaku_merge` 全目录 | **128 例通过**（89 + 本轮 39：part_alignment 25 + panel_alignment 14） |
+| 全量 `test/pages test/utils test/plugin` | `+180 -2`；180 = 基线 141 + 39；`-2` 与基线同一对既有失败 |
+| analyze | 38 issues / 0 error，与基线一致；本轮两个目录单独分析 `No issues found!` |
+| format | 17 个文件 `0 changed` |
+| OpenSpec | strict valid |
+| 依赖/生成物 | `git status` 只有 5 个允许文件；`pubspec.*`、protobuf、`canvas_danmaku` 无改动；全程 `--no-pub` |
+| 网络 | 新增测试全部使用 mock repository / `SegmentServer`，无真实请求；播放位置、暂停态与弹幕播放未被触碰 |
+
+### 26.9 本轮失败与修正（保留，不删除）
+
+1. **测试自身期望写错（非生产缺陷）**：`recomputing replaces...` 首版只给 P1 填了时长，P2 没有有效值，`offsetSeconds` 为 null；改为 P1/P2 都有逐 P 时长后通过。
+2. **溢出期望写错**：期望“P2 偏移为 null”实际是 P2 偏移等于 maxSeconds、只有 P3 才不可计算；改为断言 P2 == maxSeconds、P3 == null。
+3. **24:00 除以分 P 数算错**：首版按 4 分 P 的规格示例写 6:00（360），实际测试来源是 3 分 P（480）；改断言为 0/480/960。同类错误还有把 2 分 P 的期望写成 480，改为 720。
+4. **widget 测试里用 `pumpEventQueue()` 挂死**：`pumpEventQueue` 在 `testWidgets` 的 fake async 区里依赖零延时定时器，不推进时钟就永不完成（`setUp` 里用它是另一回事）；改为 `await tester.pump()`。
+5. **对未勾选分 P 断言偏移输入框**：多分 P 来源默认不勾选，因此不存在偏移编辑器，`controller.widget()` 抛 `Bad state: No element`；改为先勾选再断言。
+6. **直接调用 `controller.applyOffset()` 验证回填不生效**：面板不订阅 `sources`（§22.4 第 4 条），外部改动不会触发重建。改为通过编辑框输入驱动面板自身的 `_applyOffset → _refreshUi` 路径，这样 `didUpdateWidget` 真的执行，旧的 `~/1000` 截断会立刻让断言失败。
+7. **分段数误判**：批量用例沿用了 1800 秒的测试分 P，5 个分段让 `segments.cids` 变成 `[201,201,201]`；该用例改用 300 秒分 P。
+8. **控制器在同一帧 dispose 的风险**：`_resetAlignmentFor` 首版直接 `dispose()` 旧 `TextEditingController`，而此时旧的 `TextField` 仍挂载在同一帧；改为复用同 CID 的控制器并清空文本，只随面板销毁。
+
+### 26.10 偏差与限制
+
+| 项 | 说明 |
+|---|---|
+| `_LocalCachePartAlignmentStore` 未被自动化覆盖 | 它依赖 `GStorage.localCache`（Hive 未初始化）。本轮用 `PartAlignmentCodec` + `MemoryPartAlignmentStore` + 注入式 `_ThrowingAlignmentStore` 覆盖校验、隔离与失败降级；真实 `put/get` 只在应用运行时生效，需 7.2 真机复核。 |
+| 逐 P 输入在换来源后清空 | 复用同 CID 的控制器并清空文本，因此同一 CID 在新来源里也不会预填旧值；“只保留当前编辑会话”按“当前来源详情”理解。 |
+| 关闭开关保留已写回的偏移 | 规格只要求“恢复普通逐 P 偏移编辑且不再自动重算”，未要求回滚；保留用户可见值，避免关闭开关造成静默跳变。 |
+| 均分向下取整 | 总秒数不能被分 P 数整除时每 P 取 `total ~/ n`，余数不上抬；规格未定义取整方式，此处选择不产生“总和超过本集”的偏差，已在 5.2 用例中固定。 |
+| 溢出语义 | 累计超过 int64 可表示的秒数时，溢出点之后的分 P 不再给偏移并提示，属于极端输入的防御，不影响正常时长。 |
+| 面板不订阅 `sources`（历史项） | 仍然存在（§22.4 第 4 条）。因此“顺延写回的偏移”只在面板自身重建时体现在合并视图；本轮未改这一机制，6.2 处理。 |
+| 未验证 | 真机上的顺延面板交互、横竖屏布局与 PiP/全屏下的写回（7.2）；真实 `localCache` 写入/回填与 50 条淘汰（7.2/6.1）；`_OffsetEditor` 小数输入在移动端软键盘上的可用性（7.2）。 |
+
+### 26.11 勾选建议与门禁结论
+
+| 任务 | 建议 | 代码证据 | 测试证据 |
+|---|---|---|---|
+| 5.1 | **建议勾选** | `part_alignment.dart`：`PartAlignmentParser.parseSeconds/isInvalid`，三层溢出校验，无 `pow` 进位 | 4 例（含 ` 7:00 `、负数、小数、`1:60`、额外冒号、缺段、毫秒/小时溢出） |
+| 5.2 | **建议勾选** | `part_alignment.dart`：`PartAlignment.compute`（等长 > 逐 P > 均分、只累计已选有效、每次从原始输入重算、片长不参与） | 14 例（P1/P2/P4、取消 P2、首个无效、优先级、重复计算、片长不参与、溢出） |
+| 5.3 | **建议勾选** | `view.dart`：`_buildAlignPanel` 等、`_setAlignEnabled`、`_scheduleAlignment`、`_writeBackOffsets`、`_alignmentHint`、`_OffsetEditor` 毫秒精度 | 10 例 widget（多分 P 才显示、默认关闭、350ms 只算一次、独立写回、预览、>2 秒提示、关闭不重算、非整秒显示/回填） |
+| 5.4 | **建议勾选** | `part_alignment.dart` 的 `PartAlignmentDraft/Store/Codec` + `view.dart` 的 `_LocalCachePartAlignmentStore`、`_resetAlignmentFor`、`_writeAlignmentDraft` | 5 例编解码 + 4 例 widget（重开回填、无效存储忽略、写入失败不阻塞计算与合并、开关不持久化） |
+
+**门禁结论：5.1～5.4 的实现与自动化门禁通过，未发现阻塞问题；可以进入第 6 章（6.1 会话存储）。**
+
+必须同时记住：
+
+1. 证据是纯单元 + widget 级。真机顺延、`localCache` 真实读写与软键盘小数输入仍属 7.2 未验证项。
+2. 缩进开关不持久化、逐 P 时长不跨会话，均由测试固定；若 6.1 想复用这一存储键，需先评审键结构（当前只有 `equal`/`total` 两项）。
+3. 面板不订阅 `sources` 的历史限制未在本轮消除，6.2 自动恢复时仍需处理。
+
+---
+
+## 27. 第十一轮独立复核：5.1～5.4 门禁（2026-12-02）
+
+### 27.1 复跑结果
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge -r compact` | **+128 全过**（89 + 本轮 39） |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | **+180 -2**；2 例仍是既有 `deleted_account_test.dart` |
+| `flutter analyze --no-pub` | 38 issues / 0 error；`danmaku_merge` + 测试目录单独分析 `No issues found!` |
+| `dart format --output=none --set-exit-if-changed`（相关两目录） | 17 文件 **0 changed** |
+| `openspec validate ... --strict` | **valid** |
+
+`git status` 与报告一致：`view.dart`、`verification.md`、`panel_harness.dart`、新增 `part_alignment.dart`、`part_alignment_test.dart`、`panel_alignment_test.dart`；未改播放核心、依赖或第 6 章文件。
+
+### 27.2 阻塞缺陷：无效的逐 P 输入仍回退到总时长均分
+
+规格《有效时长来源优先级》明确“三者均无有效值时该 P 不参与顺延累计”，《只累计已选且有效的分 P》明确“未勾选或无效分 P MUST NOT 产生顺延或参与累计”；任务 5.1 也要求无效值不得静默参与计算。
+
+当前 `PartAlignment.compute` 虽然计算了 `perPartInvalid`，但没有用它阻断回退：
+
+```dart
+} else if ((perParsed ?? 0) > 0) {
+  effective = perParsed;
+  origin = EffectiveDurationOrigin.perPart;
+} else if (usableAverage != null) {
+  effective = usableAverage;
+  origin = EffectiveDurationOrigin.totalAverage;
+}
+```
+
+因此“某 P 填 `1:60` + 填了本集 24:00”时，该 P 仍拿到 12:00，并且被计入累计。复现结果（直接调用纯函数）：
+
+```text
+201 invalid=true effective=720 origin=totalAverage offset=0
+202 invalid=false effective=720 origin=totalAverage offset=720
+```
+
+期望：P1 `effective == null`、`origin == none`、`offset == null`；P2 作为首个有效已选分 P，`offset == 0`。这是 5.2 的计算缺陷，也会通过 `_writeBackOffsets` 直接污染 5.3 的独立偏移和合并结果。
+
+修复方向：在逐 P 分支中优先判断 `perInvalid`，无效时令 `effective = null`、`origin = none`，不得进入 `usableAverage` 分支；保留“空输入/未填写”才允许均分的语义。新增至少两例：
+
+- 纯函数：`total: '24:00'`、`perPart: {201: '1:60'}`、勾选 201/202，断言 201 无有效值/无偏移，202 偏移为 0；
+- widget：开启顺延、填总时长、给 P1 填 `1:60`，断言 P1 预览为“有效 —”、P1 无偏移，P2 偏移为 0，而不是 12:00/24:00。
+
+### 27.3 5.4 的保存边界（待补）
+
+`dispose` 只取消 350ms 去抖，不 flush 当前输入；`_persistAlignment` 只在去抖到点或关闭开关时调用。因此“输入合法时长后 350ms 内直接关闭面板”会把这次输入丢掉，重新打开时无法回填，和 5.4“按来源 BV 保存并在再次打开时回填”不完全一致。建议在 `dispose` 或面板关闭路径同步/异步触发一次 `_persistAlignment`，并补一个“输入后立即关闭再重开仍回填”的 widget 用例；若认为这属于可接受边界，应写入限制，不能默认已覆盖。
+
+### 27.4 其余核对
+
+- `PartAlignmentParser` 的整数秒/`mm:ss`/`hh:mm:ss`、负数/小数/`1:60`/额外冒号/缺段/溢出均符合 5.1；边界 `9223372036854775` 通过，`9223372036854776` 拒绝。
+- `PartAlignment.compute` 的等长优先、取消 P2、P1 无效但 P2 有效、重复计算不叠加、B 站片长不参与、两秒阈值、累计溢出均成立；唯一问题就是 27.2 的无效回退。
+- `view.dart` 的 350ms 去抖、独立写回、关闭开关不重算、毫秒显示/回填、重开只回填 equal/total、无效存储忽略、写入失败不阻塞合并均有测试；`_LocalCachePartAlignmentStore` 的真实 Hive 读写仍未自动化，继续留 7.2。
+- 5.3 的“逐 P 无效”只覆盖了总时长无效，没有覆盖“逐 P 无效 + 总时长有效”，这正好漏掉 27.2。
+
+### 27.5 勾选与门禁
+
+| 任务 | 决定 | 理由 |
+|---|---|---|
+| 5.1 | **勾选** | 解析器代码与 4 组边界测试通过；未发现回退/截断 |
+| 5.2 | **不勾选** | 27.2 的无效逐 P 回退违反规格，需修 |
+| 5.3 | **不勾选** | 依赖 5.2 的计算结果，且缺少“逐 P 无效 + 总时长有效”的 widget 断言 |
+| 5.4 | **暂不勾选** | 主路径通过，但 27.3 的关闭前未落盘与规格有缺口；补 flush/测试后再复核 |
+
+**门禁结论：5.2/5.3 阻塞，5.4 待补保存边界；本轮不放行第 6 章。** 修复 27.2 并补 27.3 的用例后，重新跑 5.x 与全量（当前基线分别为 +128、+180 -2，新增用例后计数会相应增加），再由独立评审核对 5.2～5.4。
+
+---
+
+## 28. 5.2 / 5.4 修复：无效逐 P 不得回退均分、关闭前落盘（2026-12-02）
+
+### 28.1 范围
+
+只修 §27.2（阻塞）与 §27.3（5.4 保存边界），补 §27.2 要求的纯函数与 widget 用例，未改动播放核心、repository、存储键结构，也未进入第 6 章。文件改动仅 `part_alignment.dart`、`view.dart` 与两个测试文件。
+
+### 28.2 §27.2 修复：无效逐 P 输入不再回退到均分
+
+`PartAlignment.compute` 的逐 P 分支改为（等长仍然最先判断）：
+
+```dart
+} else if (perInvalid || (hasPerPartInput && (perParsed ?? 0) <= 0)) {
+  // 填了但不可用（无法解析或是 0）：该分 P 本次没有有效时长，
+  // 不得回退到总时长均分；只有空输入/未填写才允许均分。
+  effective = null;
+  origin = EffectiveDurationOrigin.none;
+} else if ((perParsed ?? 0) > 0) { ... perPart ... }
+else if (usableAverage != null) { ... totalAverage ... }
+```
+
+- `perInvalid`（`1:60`、`abc` 等）不再进入 `usableAverage`；该 P 的 `effectiveSeconds == null`、`origin == none`、`offsetSeconds == null`，也不会进 `offsetsMs`。
+- 顺带把“显式填 0”并入同一分支：`0` 是合法解析但不是有效时长，规格的优先级链虽可解释为“继续尝试均分”，但复核意见要求“只有空输入/未填写才允许均分”，因此以该口径为准，并在用例中固定。**这是一处刻意的口径选择，若评审希望 `0` 继续回退均分，只需把 `|| (hasPerPartInput && ...)` 去掉。**
+- 空输入与纯空白（`''` / `'   '`）仍视为未填写，照常使用均分。
+
+修复后的复现结果（两个分 P、`total: '24:00'`、`perPart: {201: '1:60'}`、勾选 201/202）：
+
+```text
+201 invalid=true  effective=null origin=none        offset=null
+202 invalid=false effective=720  origin=totalAverage offset=0
+```
+
+### 28.3 §27.3 修复：关闭前落盘
+
+`dispose()` 在取消去抖之前补一次落盘：
+
+```dart
+if (_alignEnabled || _alignDebouncer.isPending) {
+  _persistAlignment();
+}
+_alignDebouncer.dispose();
+```
+
+- 触发条件限定为“顺延面板开着”或“还有待触发的输入”，因此普通打开/关闭（从未开启顺延、也未改动时长）不会写存储，更不会因为单分 P 来源拿到空输入而误删该 BV 的条目。
+- 落盘仍是 fire-and-forget（`unawaited` + 双层 try-catch），关闭路径不等待 I/O，写入失败不影响关闭。
+- 关闭开关时原本就会落盘一次（§26.5），与本条互补：`350ms` 内关面板走 dispose，先关开关再关面板走前者。
+
+### 28.4 新增用例
+
+`part_alignment_test.dart`（+3，共 28 例）：
+
+| 用例 | 断言 |
+|---|---|
+| `an invalid per-part input never falls back to the average` | 两个分 P、总时长 24:00、P1=`1:60`、勾选 201/202：P1 `perPartInvalid`、`effective == null`、`origin == none`、`offset == null`、`offsetsMs` 不含 201；P2 有效值 720（均分）且**偏移 0** |
+| `an explicitly filled zero does not fall back to the average` | P1=`0`：无有效值、`origin == none`、无偏移，P2 偏移 0 |
+| `a blank per-part input still uses the average` | `''` 与 `'   '` 都按未填写处理：P1 有效 720、`origin == totalAverage`、P2 偏移 720 |
+
+`panel_alignment_test.dart`（+2，共 16 例）：
+
+| 用例 | 断言 |
+|---|---|
+| `an invalid per-part input is never averaged` | 三分 P、总时长 24:00、勾选 201/202：先基线 P2 偏移 480；P1 填 `1:60` 后 P1 预览 `有效 —`、`顺延 —`、偏移框 `0`，**P2 偏移框为 `0`（不是 480/720）**，P2 预览 `有效 08:00` |
+| `an input closed before the debounce is still saved` | 填 24:00 后 100ms（去抖未到点）`writeCount == 0` → 立即销毁面板 → 存储里 `total == '24:00'`、无异常 → 重开同一 BV：开关仍为 false，开启后本集字段回填 `24:00` |
+
+### 28.5 变异验证（证明新用例有牙）
+
+| 变异 | 结果 |
+|---|---|
+| 去掉“填了但不可用”分支（恢复 §27.2 的回退） | 3 例失败：`an invalid per-part input never falls back to the average`、`an explicitly filled zero does not fall back to the average`、`an invalid per-part input is never averaged`（`空白` 用例仍通过，证明它只测“未填写可用均分”） |
+| 去掉 `dispose` 里的落盘 | `an input closed before the debounce is still saved` 失败 |
+
+变异后已恢复实现并重跑（见 28.6）。
+
+### 28.6 命令与真实结果
+
+```text
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages/video/danmaku_merge -r compact
+# 00:22 +133: All tests passed!
+
+D:/dev/flutter/bin/flutter.bat test --no-pub test/pages test/utils test/plugin -r compact
+# 00:26 +185 -2: Some tests failed.
+# 2 例仍是既有 deleted_account_test.dart（GStorage.setting 未初始化）
+
+D:/dev/flutter/bin/flutter.bat analyze --no-pub            # 38 issues found.（0 error，与基线一致）
+D:/dev/flutter/bin/flutter.bat analyze --no-pub lib/pages/video/danmaku_merge test/pages/video/danmaku_merge
+# No issues found!
+dart format --output=none --set-exit-if-changed lib/pages/video/danmaku_merge test/pages/video/danmaku_merge
+# Formatted 17 files (0 changed)
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+# Change 'add-multi-source-danmaku' is valid
+```
+
+| 项目 | 上一轮 | 本轮 | 说明 |
+|---|---|---|---|
+| `danmaku_merge` 目录 | +128 | **+133** | 128 + 5（part_alignment 3、panel_alignment 2） |
+| 全量 `test/pages test/utils test/plugin` | +180 -2 | **+185 -2** | 185 = 180 + 5；`-2` 与基线同一对既有失败 |
+| analyze | 38 / 0 | 38 / 0 | 无新增 |
+| format | 17 / 0 | 17 / 0 | 无变更 |
+| OpenSpec | valid | valid | 文档同步 §27/§28 |
+
+`git status` 仍只有允许文件（`view.dart`、`part_alignment.dart`、两个测试与 `panel_harness.dart`，外加评审更新的 `verification/design/tasks/EXECUTION_GUIDE`）；未改 `pubspec.*`、protobuf、`canvas_danmaku`、播放核心或第 6 章文件；全程 `--no-pub`，新增测试无网络请求。
+
+### 28.7 本轮失败与修正（保留）
+
+1. 新纯函数用例首版沿用 `run()` 默认的 4 个分 P，却按 3 个分 P 的 24:00/3=480 写期望，实际得 360；改为显式 `partCount: 2` 并把期望改成 720，与 §27.2 的复现数据（12:00）对齐。
+2. `expect(store.writeCount, 0)` 在销毁前先断言，避免把“已落盘”当成“未落盘”通过；随后用 `pumpWidget(SizedBox.shrink())` 触发 `dispose` 再断言，保证测的是关闭路径而不是去抖路径。
+
+### 28.8 偏差与限制
+
+| 项 | 说明 |
+|---|---|
+| “显式填 0”按不可用处理 | 见 28.2；规格的优先级链可解释为继续均分，本轮按复核意见选择“只有空输入/未填写才均分”，并已用两处用例固定。若口径要改，改动是一行条件。 |
+| 落盘仍是 fire-and-forget | `dispose` 不等待 I/O。`localCache` 的 `put` 在正常生命周期内会完成；进程被系统直接杀死时最后一次写入仍可能丢失，属 6.1 写入队列/修订号要解决的问题。 |
+| `_LocalCachePartAlignmentStore` 真机路径未自动化 | 仍依赖 Hive 初始化，留 7.2。 |
+| 其余未验证 | 真机顺延交互、横竖屏布局、软键盘小数输入，仍按 7.2 未验证；面板不订阅 `sources`（§22.4 第 4 条）未变。 |
+
+### 28.9 勾选建议与门禁结论
+
+| 任务 | 建议 | 依据 |
+|---|---|---|
+| 5.2 | **建议勾选** | §27.2 缺陷已闭合（无效/零不回退均分，空输入仍均分）；纯函数 17 例覆盖规格全部场景 + 两处变异验证 |
+| 5.3 | **建议勾选** | 补上“逐 P 无效 + 总时长有效”的 widget 断言（P1 `有效 —`、P2 偏移 0），350ms 去抖、独立写回、预览、>2 秒提示、关闭不重算均有用例 |
+| 5.4 | **建议勾选** | `dispose` 前落盘 + “输入后立即关闭再重开仍回填”用例，与重开回填、无效存储、写入失败、开关不持久化共同覆盖任务描述 |
+
+**门禁结论：§27.2 阻塞与 §27.3 缺口均已闭合，5.x 自动化与静态门禁通过，无阻塞问题。** 是否勾选 5.2～5.4 仍需独立评审核对；第 6 章暂不进入。
+
+---
+
+## 29. 第十二轮独立复核：5.2～5.4 修复验收（2026-12-02）
+
+### 29.1 复跑结果
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge -r compact` | **+133 全过**（上一轮 128 + 5） |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | **+185 -2**；2 例仍是既有 `deleted_account_test.dart` |
+| `flutter analyze --no-pub` | 38 issues / 0 error；相关两目录单独分析 `No issues found!` |
+| `dart format --output=none --set-exit-if-changed`（相关两目录） | 17 文件 **0 changed** |
+| `openspec validate ... --strict` | **valid** |
+
+`git status` 仅允许文件；未改播放核心、`pubspec.*`、protobuf、`canvas_danmaku` 或第 6 章文件。
+
+### 29.2 §27.2 核对
+
+`PartAlignment.compute` 的逐 P 分支现在先判断：
+
+```dart
+} else if (perInvalid || (hasPerPartInput && (perParsed ?? 0) <= 0)) {
+  effective = null;
+  origin = EffectiveDurationOrigin.none;
+} else if ((perParsed ?? 0) > 0) {
+  effective = perParsed;
+  origin = EffectiveDurationOrigin.perPart;
+} else if (usableAverage != null) {
+  effective = usableAverage;
+  origin = EffectiveDurationOrigin.totalAverage;
+}
+```
+
+- 无效输入（`1:60`、`abc`）不再进入均分；`1:60` + `24:00` 的复现结果已变为 P1 `null/none/null`、P2 `720/totalAverage/offset 0`。
+- 显式 `0` 也被视为“填了但不可用”，不进入均分；`''`/`'   '` 仍按未填写使用均分。
+- 新增 3 个纯函数用例和 1 个 widget 用例覆盖该分支；变异去掉该分支时 3 例失败，说明测试能抓住回退。
+- 5.3 的 widget 用例断言 P1 `有效 —`、`顺延 —`、偏移框 `0`，P2 偏移 `0`，与计算层一致。
+
+**口径说明**：显式 `0` 是否应回退均分，规格原文可作两种解释；本次按“只有空输入/未填写才允许均分”固定，并写入测试。若产品口径改为“0 也回退”，删除 `|| (hasPerPartInput && ...)` 即可，需同步改两个用例。
+
+### 29.3 §27.3 核对
+
+`dispose` 在取消去抖前执行：
+
+```dart
+if (_alignEnabled || _alignDebouncer.isPending) {
+  _persistAlignment();
+}
+```
+
+- 触发条件限定为“面板开着或还有待触发输入”，普通打开/关闭不会写存储，也不会误删单分 P 的条目。
+- 新用例在 100ms 时确认 `writeCount == 0`，销毁面板后存储拿到 `24:00`，重开同 BV 开关仍关闭、开启后回填；去掉 dispose 落盘时该用例失败。
+- 落盘仍是 fire-and-forget，真实 `localCache` 的异步完成与进程被杀时最后一次写入仍属 6.1/7.2，不当成 5.4 已完成。
+
+### 29.4 保留边界（不阻塞本轮）
+
+1. **350ms 内切换来源不会 flush 旧 BV**：`_loadDetail` 成功后 `_resetAlignmentFor` 会 cancel 待触发去抖并清空字段；若旧来源的输入还没到 350ms，旧 BV 的这次输入不会落盘。当前用例覆盖“关闭面板”，未覆盖“快速切换来源”。建议 6.1 统一写入队列时，在替换 `_detail` 前对旧 `detail.bvid` 补一次 `_persistAlignment`，并补对应 widget 用例。
+2. `_LocalCachePartAlignmentStore` 真实 Hive 读写仍未自动化；5.4 的证据是 codec + Memory store + 注入失败 store，真实 `put/get` 留 7.2。
+3. 5.2 的“显式 0 不回退均分”是刻意口径，不是规格唯一解；若后续调整，需同步测试与文档。
+4. 面板不订阅 `sources`（§22.4 第 4 条）仍未变，6.2 自动恢复时处理。
+
+### 29.5 勾选与门禁
+
+| 任务 | 决定 | 理由 |
+|---|---|---|
+| 5.2 | **勾选** | §27.2 已闭合；无效/零不回退，空输入仍均分；纯函数与变异验证通过 |
+| 5.3 | **勾选** | 补上“逐 P 无效 + 总时长有效”的 widget 断言；去抖、写回、预览、提示、关闭不重算均有覆盖 |
+| 5.4 | **勾选** | dispose 前落盘 + 立即关闭重开用例通过；主路径、无效存储、写入失败、开关不持久化均覆盖；真实 Hive 留 7.2 |
+
+**门禁结论：5.1～5.4 通过，5.x 阶段闭合，可以进入第 6 章（6.1 会话存储）。** 进入 6.x 前先记住 29.4 的快速切换来源 flush 边界，不要在 6.1 的单一写入队列里重复实现一套 5.4 存储。

@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/controller.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/model.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/part_alignment.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/repository.dart';
+import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:flutter/services.dart' show FilteringTextInputFormatter;
@@ -88,10 +90,17 @@ class DanmakuMergePanel extends StatefulWidget {
     this.onSourcesChanged,
     this.initialKeyword,
     this.onClose,
+    this.alignmentStore,
     super.key,
   });
 
   final DanmakuMergeController controller;
+
+  /// 有效时长输入记忆的窄存储；为空时使用 `localCache` 实现。
+  ///
+  /// 只保存来源 BV 对应的“本集有效时长”和“每 P 等长时长”，
+  /// 逐 P 有效时长与顺延开关都只属于当前编辑会话。
+  final PartAlignmentStore? alignmentStore;
 
   /// 来源集合变化后的回调；面板关闭后仍会回调，UI 更新则不再发生。
   final DanmakuSourcesChanged? onSourcesChanged;
@@ -118,6 +127,22 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
   final Map<int, int> _pendingOffsetMs = <int, int>{};
   final Map<String, SourcePartInfo> _knownParts = <String, SourcePartInfo>{};
   final Map<String, Timer> _offsetTimers = <String, Timer>{};
+
+  /// 有效时长顺延：开关默认关闭、不持久化（规格：重新打开多分 P 来源）。
+  bool _alignEnabled = false;
+  final TextEditingController _equalLengthController = TextEditingController();
+  final TextEditingController _totalLengthController = TextEditingController();
+  final Map<int, TextEditingController> _alignPartControllers =
+      <int, TextEditingController>{};
+  final AlignmentDebouncer _alignDebouncer = AlignmentDebouncer();
+  PartAlignmentResult? _alignResult;
+  String? _alignHint;
+  bool _alignHintError = false;
+
+  /// 顺延写回过的分 P；再次计算时要把已失效的偏移清掉，避免残留。
+  Set<int> _alignManagedCids = <int>{};
+
+  late final PartAlignmentStore _alignmentStore;
 
   List<SourceSearchItem> _results = const <SourceSearchItem>[];
   SourceVideo? _detail;
@@ -148,6 +173,7 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
     _controller = widget.controller;
     _repository = _controller.repository;
     _onSourcesChanged = widget.onSourcesChanged;
+    _alignmentStore = widget.alignmentStore ?? _LocalCachePartAlignmentStore();
     _inputController = TextEditingController(text: widget.initialKeyword ?? '');
     _tabController = TabController(length: 2, vsync: this)
       ..addListener(_onTabChanged);
@@ -161,6 +187,19 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
       timer.cancel();
     }
     _offsetTimers.clear();
+    // 关闭面板前把还没到 350ms 的输入落盘，否则“输入后立即关闭”会丢配置
+    // （规格：按来源 BV 保存并在再次打开时回填）。
+    if (_alignEnabled || _alignDebouncer.isPending) {
+      _persistAlignment();
+    }
+    // 关闭面板后不得再触发待计算的顺延（规格：关闭后不重算）。
+    _alignDebouncer.dispose();
+    _equalLengthController.dispose();
+    _totalLengthController.dispose();
+    for (final controller in _alignPartControllers.values) {
+      controller.dispose();
+    }
+    _alignPartControllers.clear();
     _tabController
       ..removeListener(_onTabChanged)
       ..dispose();
@@ -286,6 +325,8 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
         if (_detail case final detail?) ...[
           const SizedBox(height: 12),
           _buildDetailHeader(theme, detail),
+          // 只有多分 P 来源才提供有效时长顺延（规格：单分 P 不显示）。
+          if (detail.parts.length > 1) _buildAlignPanel(theme, detail),
           for (final part in detail.parts) _buildPartTile(theme, part),
         ],
         const SizedBox(height: 16),
@@ -415,6 +456,351 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
         ],
       ),
     );
+  }
+
+  // ------------------------------------------------------ 有效时长顺延（5.x）
+
+  Widget _buildAlignPanel(ThemeData theme, SourceVideo detail) {
+    return Card(
+      key: const Key('dm-align-panel'),
+      margin: const EdgeInsets.only(top: 10),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('有效时长顺延', style: theme.textTheme.bodyMedium),
+                      Text(
+                        '按已选分 P 的正片时长累计推迟',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.outline,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  key: const Key('dm-align-toggle'),
+                  value: _alignEnabled,
+                  onChanged: _setAlignEnabled,
+                ),
+              ],
+            ),
+            if (!_alignEnabled)
+              Text(
+                'B 站片长只作对照，不参与顺延计算',
+                key: const Key('dm-align-off'),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.outline,
+                ),
+              )
+            else ...[
+              _buildAlignField(
+                theme,
+                fieldKey: const Key('dm-align-equal'),
+                controller: _equalLengthController,
+                label: '每 P 等长',
+                invalid: _alignResult?.equalLengthInvalid ?? false,
+              ),
+              _buildAlignField(
+                theme,
+                fieldKey: const Key('dm-align-total'),
+                controller: _totalLengthController,
+                label: '本集有效时长',
+                invalid: _alignResult?.totalLengthInvalid ?? false,
+              ),
+              if (_alignHint case final hint?)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    hint,
+                    key: const Key('dm-align-hint'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _alignHintError
+                          ? theme.colorScheme.error
+                          : theme.colorScheme.outline,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 2),
+              for (final part in detail.parts) _buildAlignRow(theme, part),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAlignField(
+    ThemeData theme, {
+    required Key fieldKey,
+    required TextEditingController controller,
+    required String label,
+    required bool invalid,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 86,
+            child: Text(label, style: theme.textTheme.bodySmall),
+          ),
+          Expanded(
+            child: TextField(
+              key: fieldKey,
+              controller: controller,
+              decoration: InputDecoration(
+                isDense: true,
+                border: const OutlineInputBorder(),
+                hintText: '如 7:00 或 420',
+                errorText: invalid ? '无法解析' : null,
+                errorStyle: const TextStyle(fontSize: 10),
+              ),
+              onChanged: (_) => _scheduleAlignment(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAlignRow(ThemeData theme, SourcePartInfo part) {
+    final entry = _alignResult?.entryOf(part.cid);
+    final selected = _selectedCids.contains(part.cid);
+    final effective = entry?.effectiveSeconds;
+    final offset = entry?.offsetSeconds;
+    final bilibili = part.hasValidDuration
+        ? DurationUtils.formatDuration(part.durationSeconds)
+        : '未知';
+    final muted = theme.colorScheme.outline;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 28,
+            child: Text('P${part.page}', style: theme.textTheme.bodySmall),
+          ),
+          SizedBox(
+            width: 88,
+            child: TextField(
+              key: Key('dm-align-part-${part.cid}'),
+              controller: _alignPartControllers[part.cid],
+              decoration: InputDecoration(
+                isDense: true,
+                border: const OutlineInputBorder(),
+                hintText: '时长',
+                errorText: (entry?.perPartInvalid ?? false) ? '' : null,
+                errorStyle: const TextStyle(fontSize: 10),
+              ),
+              onChanged: (_) => _scheduleAlignment(),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '有效 ${effective == null ? '—' : DurationUtils.formatDuration(effective)}',
+                  key: Key('dm-align-effective-${part.cid}'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: selected ? null : muted,
+                  ),
+                ),
+                Text(
+                  '顺延 ${offset == null ? '—' : DurationUtils.formatDuration(offset)}'
+                  ' · 片长 $bilibili',
+                  key: Key('dm-align-offset-${part.cid}'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: selected ? theme.colorScheme.primary : muted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 顺延开关：默认关闭；开启时立刻按当前输入算一次，关闭时取消待计算结果。
+  void _setAlignEnabled(bool value) {
+    _alignDebouncer.cancel();
+    if (!value) {
+      setState(() {
+        _alignEnabled = false;
+        _alignResult = null;
+        _alignHint = null;
+        _alignHintError = false;
+      });
+      // 关闭只停止自动重算，已经输入的时长仍按来源 BV 记住。
+      _persistAlignment();
+      return;
+    }
+    setState(() => _alignEnabled = true);
+    _recomputeAlignment();
+  }
+
+  /// 时长输入变化：350ms 去抖后只算一次。
+  void _scheduleAlignment() {
+    if (!_alignEnabled) return;
+    _alignDebouncer.schedule(_applyScheduledAlignment);
+  }
+
+  void _applyScheduledAlignment() {
+    if (!mounted || !_alignEnabled) return;
+    _recomputeAlignment();
+    _persistAlignment();
+  }
+
+  void _recomputeAlignment() {
+    final detail = _detail;
+    if (!_alignEnabled || detail == null) return;
+    final result = PartAlignment.compute(
+      parts: <AlignedPart>[
+        for (final part in detail.parts)
+          AlignedPart(
+            cid: part.cid,
+            page: part.page,
+            bilibiliDurationSeconds: part.durationSeconds,
+          ),
+      ],
+      selectedCids: _selectedCids,
+      equalLengthText: _equalLengthController.text,
+      totalLengthText: _totalLengthController.text,
+      perPartTexts: <int, String>{
+        for (final entry in _alignPartControllers.entries)
+          entry.key: entry.value.text,
+      },
+    );
+    final (hint, isError) = _alignmentHint(result);
+    setState(() {
+      _alignResult = result;
+      _writeBackOffsets(result);
+      _alignHint = hint;
+      _alignHintError = isError;
+    });
+  }
+
+  /// 每个已选分 P 写回自己的独立推迟偏移；上次写过但本次失效的归零。
+  void _writeBackOffsets(PartAlignmentResult result) {
+    final next = <int>{};
+    for (final entry in result.entries) {
+      final offsetSeconds = entry.offsetSeconds;
+      if (offsetSeconds == null) continue;
+      _pendingOffsetMs[entry.cid] = offsetSeconds * 1000;
+      next.add(entry.cid);
+    }
+    for (final cid in _alignManagedCids.difference(next)) {
+      _pendingOffsetMs[cid] = 0;
+    }
+    _alignManagedCids = next;
+  }
+
+  (String?, bool) _alignmentHint(PartAlignmentResult result) {
+    if (result.hasOverflow) {
+      return ('有效时长合计超出可计算范围，后续分 P 未写入顺延', true);
+    }
+    if (!result.hasUsableInput) {
+      return ('可填写本集有效时长、每 P 等长或逐 P 有效时长', false);
+    }
+    if (result.isInconsistentWithTotal) {
+      final total = result.totalLengthSeconds!;
+      return (
+        '已选分 P 有效合计 '
+            '${DurationUtils.formatDuration(result.selectedEffectiveTotalSeconds)}'
+            ' 与本集 ${DurationUtils.formatDuration(total)} 相差超过 2 秒，请检查',
+        true,
+      );
+    }
+    return (null, false);
+  }
+
+  /// 只把可解析且大于零的两项按来源 BV 写入窄存储。
+  void _persistAlignment() {
+    final detail = _detail;
+    if (detail == null) return;
+    unawaited(
+      _writeAlignmentDraft(
+        detail.bvid,
+        PartAlignmentDraft(
+          equalLength: _usableAlignmentText(_equalLengthController.text),
+          totalLength: _usableAlignmentText(_totalLengthController.text),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _writeAlignmentDraft(
+    String bvid,
+    PartAlignmentDraft draft,
+  ) async {
+    try {
+      await _alignmentStore.write(bvid, draft);
+    } catch (_) {
+      // 存储失败只影响回填，不阻止计算与合并（规格：保存状态失败）。
+    }
+  }
+
+  static String? _usableAlignmentText(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+    return (const PartAlignmentParser().parseSeconds(text) ?? 0) > 0
+        ? text
+        : null;
+  }
+
+  /// 重新打开同一来源时回填；无效存储按未填写处理，且不恢复开关状态。
+  void _resetAlignmentFor(SourceVideo detail) {
+    _alignDebouncer.cancel();
+    // 复用同 CID 的控制器、清空内容，而不是就地 dispose：
+    // 此刻旧的 TextField 仍挂载在同一帧里，控制器只能随面板一起销毁。
+    for (final part in detail.parts) {
+      final controller = _alignPartControllers.putIfAbsent(
+        part.cid,
+        TextEditingController.new,
+      );
+      if (controller.text.isNotEmpty) controller.text = '';
+    }
+    _alignEnabled = false;
+    _alignResult = null;
+    _alignHint = null;
+    _alignHintError = false;
+    _alignManagedCids = <int>{};
+    _equalLengthController.text = '';
+    _totalLengthController.text = '';
+
+    if (detail.parts.length < 2) return;
+    final draft = _readAlignmentDraft(detail.bvid);
+    if (draft == null) return;
+    _equalLengthController.text =
+        _usableAlignmentText(draft.equalLength ?? '') ?? '';
+    _totalLengthController.text =
+        _usableAlignmentText(draft.totalLength ?? '') ?? '';
+  }
+
+  PartAlignmentDraft? _readAlignmentDraft(String bvid) {
+    try {
+      return _alignmentStore.read(bvid);
+    } catch (_) {
+      return null;
+    }
   }
 
   // ------------------------------------------------------------------ 已合并
@@ -670,6 +1056,7 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
           for (final part in response.parts) {
             _knownParts[part.sourceId] = part;
           }
+          _resetAlignmentFor(response);
           // 单分 P 来源只有一种选择，默认勾选；多分 P 必须显式勾选。
           // 当前视频自身的 CID 永远不会成为来源（与服务端无关的本地约束）。
           if (response.parts.length == 1 &&
@@ -692,6 +1079,8 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
     setState(() {
       if (!_selectedCids.remove(cid)) _selectedCids.add(cid);
     });
+    // 勾选变化会改变累计顺序，立即重算，不等待输入去抖。
+    if (_alignEnabled) _recomputeAlignment();
   }
 
   // ------------------------------------------------------------------ 合并
@@ -947,8 +1336,8 @@ class _DanmakuMergePanelState extends State<DanmakuMergePanel>
 
 /// 普通逐来源偏移编辑：提前/推迟 + 秒数。
 ///
-/// 有效时长顺延属于 5.x，本组件只提供普通偏移；`mm:ss` 形式的偏移输入
-/// 也不在本轮范围（偏移以“秒”为单位）。
+/// 支持到毫秒精度：非整秒偏移显示为 `1.5`，不再用 `~/1000` 截断。
+/// `mm:ss` 形式的偏移输入不在本组件范围内（偏移以“秒”为单位）。
 class _OffsetEditor extends StatefulWidget {
   const _OffsetEditor({
     required this.initialOffsetMs,
@@ -969,6 +1358,12 @@ class _OffsetEditor extends StatefulWidget {
 }
 
 class _OffsetEditorState extends State<_OffsetEditor> {
+  /// 整数秒或最多三位小数（毫秒）；负数、多余小数点都视为无效。
+  static final RegExp _offsetPattern = RegExp(r'^(\d+)(?:\.(\d{1,3}))?$');
+
+  /// 秒数安全上限：保证换算毫秒后不溢出。
+  static const int _maxWholeSeconds = 9223372036854774;
+
   late bool _advance;
   late final TextEditingController _textController;
   bool _invalid = false;
@@ -978,7 +1373,7 @@ class _OffsetEditorState extends State<_OffsetEditor> {
     super.initState();
     _advance = widget.initialOffsetMs < 0;
     _textController = TextEditingController(
-      text: _secondsText(widget.initialOffsetMs),
+      text: _offsetText(widget.initialOffsetMs),
     );
   }
 
@@ -986,10 +1381,13 @@ class _OffsetEditorState extends State<_OffsetEditor> {
   void didUpdateWidget(covariant _OffsetEditor oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.initialOffsetMs == oldWidget.initialOffsetMs) return;
-    final current = int.tryParse(_textController.text.trim());
-    if (current != null && _signed(current) == widget.initialOffsetMs) return;
+    final currentMs = _parseMs(_textController.text);
+    if (currentMs != null && _signedMs(currentMs) == widget.initialOffsetMs) {
+      return;
+    }
     _advance = widget.initialOffsetMs < 0;
-    _textController.text = _secondsText(widget.initialOffsetMs);
+    _textController.text = _offsetText(widget.initialOffsetMs);
+    _invalid = false;
   }
 
   @override
@@ -998,24 +1396,48 @@ class _OffsetEditorState extends State<_OffsetEditor> {
     super.dispose();
   }
 
-  static String _secondsText(int offsetMs) => '${offsetMs.abs() ~/ 1000}';
+  /// 毫秒 → 秒文本，保留毫秒精度（1500ms → `1.5`）。
+  static String _offsetText(int offsetMs) {
+    final abs = offsetMs.abs();
+    final whole = abs ~/ 1000;
+    final fraction = abs % 1000;
+    if (fraction == 0) return '$whole';
+    final digits = fraction
+        .toString()
+        .padLeft(3, '0')
+        .replaceFirst(RegExp(r'0+$'), '');
+    return '$whole.$digits';
+  }
 
-  int _signed(int seconds) => _advance ? -seconds * 1000 : seconds * 1000;
+  /// 秒文本 → 毫秒；非法返回 null，不静默截断。
+  static int? _parseMs(String raw) {
+    final match = _offsetPattern.firstMatch(raw.trim());
+    if (match == null) return null;
+    final whole = int.tryParse(match.group(1)!);
+    if (whole == null || whole > _maxWholeSeconds) return null;
+    final fraction = match.group(2);
+    final fractionMs = fraction == null
+        ? 0
+        : int.parse(fraction.padRight(3, '0'));
+    return whole * 1000 + fractionMs;
+  }
+
+  int _signedMs(int milliseconds) => _advance ? -milliseconds : milliseconds;
 
   void _onTextChanged(String value) {
     final text = value.trim();
-    final seconds = int.tryParse(text);
-    final invalid = text.isNotEmpty && (seconds == null || seconds < 0);
+    final milliseconds = _parseMs(text);
+    final invalid = text.isNotEmpty && milliseconds == null;
     if (invalid != _invalid) setState(() => _invalid = invalid);
-    if (invalid || seconds == null) return;
-    widget.onChanged(_signed(seconds));
+    if (milliseconds == null) return;
+    widget.onChanged(_signedMs(milliseconds));
   }
 
   void _toggleDirection() {
     setState(() => _advance = !_advance);
-    final seconds = int.tryParse(_textController.text.trim());
-    if (seconds == null) return;
-    widget.onChanged(_signed(seconds));
+    final milliseconds = _parseMs(_textController.text);
+    if (milliseconds == null) return;
+    widget.onChanged(_signedMs(milliseconds));
   }
 
   @override
@@ -1041,8 +1463,10 @@ class _OffsetEditorState extends State<_OffsetEditor> {
             key: widget.fieldKey,
             controller: _textController,
             enabled: widget.enabled,
-            keyboardType: TextInputType.number,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(RegExp(r'[\d.]')),
+            ],
             textAlign: TextAlign.center,
             decoration: InputDecoration(
               isDense: true,
@@ -1057,5 +1481,51 @@ class _OffsetEditorState extends State<_OffsetEditor> {
         Text('秒', style: theme.textTheme.bodySmall),
       ],
     );
+  }
+}
+
+/// `localCache` 上的窄存储：一个版本化 JSON 键，只保存来源 BV 对应的两项输入。
+///
+/// 不写入来源元数据、弹幕正文或任何任务状态；读取/写入失败都静默降级，
+/// 因为输入记忆不能阻塞计算与合并（任务 5.4）。
+class _LocalCachePartAlignmentStore implements PartAlignmentStore {
+  static const String storageKey = 'danmakuPartAlignment';
+
+  @override
+  PartAlignmentDraft? read(String bvid) {
+    try {
+      return PartAlignmentCodec.decode(
+        GStorage.localCache.get(storageKey),
+      )[bvid];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> write(String bvid, PartAlignmentDraft draft) async {
+    try {
+      final stored = PartAlignmentCodec.decode(
+        GStorage.localCache.get(storageKey),
+      );
+      // 先移除旧值再追加，保证 Map 顺序即最近写入顺序。
+      final entries = <String, PartAlignmentDraft>{
+        for (final entry in stored.entries)
+          if (entry.key != bvid) entry.key: entry.value,
+        if (!draft.isEmpty) bvid: draft,
+      };
+      // 保持最近的 50 个来源，避免窄存储无界增长。
+      final keys = entries.keys.toList(growable: false);
+      final overflow = keys.length - PartAlignmentCodec.maxEntries;
+      for (final key in keys.take(overflow > 0 ? overflow : 0)) {
+        entries.remove(key);
+      }
+      await GStorage.localCache.put(
+        storageKey,
+        PartAlignmentCodec.encode(entries),
+      );
+    } catch (_) {
+      // 存储不可用时忽略：界面上的输入与计算结果仍然可用。
+    }
   }
 }

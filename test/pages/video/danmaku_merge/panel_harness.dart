@@ -8,6 +8,7 @@ import 'package:PiliPlus/models_new/video/video_detail/data.dart';
 import 'package:PiliPlus/models_new/video/video_detail/page.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/controller.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/model.dart';
+import 'package:PiliPlus/pages/video/danmaku_merge/part_alignment.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/repository.dart';
 import 'package:PiliPlus/pages/video/danmaku_merge/view.dart';
 import 'package:dio/dio.dart' show CancelToken;
@@ -227,6 +228,7 @@ Future<void> pumpPanel(
   DanmakuSourcesChanged? onSourcesChanged,
   String? initialKeyword,
   List<NavigatorObserver>? observers,
+  PartAlignmentStore? alignmentStore,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
@@ -242,6 +244,7 @@ Future<void> pumpPanel(
           controller: controller,
           onSourcesChanged: onSourcesChanged,
           initialKeyword: initialKeyword,
+          alignmentStore: alignmentStore,
         ),
       ),
     ),
