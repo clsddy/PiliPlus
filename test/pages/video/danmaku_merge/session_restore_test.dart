@@ -57,6 +57,70 @@ DanmakuTargetSession _session({
   sources: sources,
 );
 
+const SourcePartInfo _manualPart = SourcePartInfo(
+  bvid: 'BV1source',
+  cid: 200,
+  page: 1,
+  partTitle: 'P1',
+  durationSeconds: 300,
+  durationOrigin: DurationOrigin.part,
+  videoTitle: '来源视频',
+  validated: true,
+);
+
+/// 让应用级写入队列（fire-and-forget）跑完，再断言存储内容。
+Future<void> _settleWrites() =>
+    Future<void>.delayed(const Duration(milliseconds: 20));
+
+/// 会话里第二个来源的手动加载入口（用于“手动加回来又移除”的组合）。
+const SourcePartInfo _manualPart300 = SourcePartInfo(
+  bvid: 'BV1other',
+  cid: 300,
+  page: 1,
+  partTitle: 'P1',
+  durationSeconds: 300,
+  durationOrigin: DurationOrigin.part,
+  videoTitle: '来源视频2',
+  validated: true,
+);
+
+/// 宿主装配会抛错的播放宿主，用于验证单来源异常被隔离。
+///
+/// 只对 [failFor] 抛错、其余来源正常装配，才能证明“失败隔离”而不是“全部失败”。
+class _ThrowingHost implements DanmakuPlaybackHost {
+  _ThrowingHost(this.danmakuCid);
+
+  @override
+  final int danmakuCid;
+
+  /// 只让这一条来源装配失败，其余来源正常装配。
+  final String failFor = 'BV1source:200';
+
+  final List<String> attached = [];
+
+  @override
+  void updateTargetDuration(int? durationMs) {}
+
+  @override
+  Future<bool> attachExternalSource({
+    required DanmakuSource source,
+    required SourceLoadSnapshot snapshot,
+  }) async {
+    attached.add(source.sourceId);
+    if (source.sourceId == failFor) throw StateError('host exploded');
+    return true;
+  }
+
+  @override
+  Future<bool> rebuildExternalSource(String sourceId) async => false;
+
+  @override
+  void detachExternalSource(String sourceId) {}
+
+  @override
+  void detachAllExternalSources() {}
+}
+
 class _SegmentServer {
   final List<({int cid, int segment})> calls = [];
   final List<Completer<LoadingState<DmSegMobileReply>>> pending = [];
@@ -117,6 +181,18 @@ void main() {
     repository: DanmakuMergeRepository(segmentLoader: server.call),
     sessionStore: sessionStore ?? store,
   );
+
+  /// 通过存储自身的读链同步取回目标会话的来源 CID。
+  ///
+  /// 落盘是 fire-and-forget，断言存储前必须等应用级写入队列；
+  /// 这里用 `readLatest` 而不是墙钟 sleep，避免 20ms 窗口带来的假阴性。
+  Future<List<int>> storedCids({int cid = _targetCid}) async {
+    final session = await store.readLatest(
+      DanmakuTarget(cid: cid, bvid: _targetBvid),
+    );
+    return session?.sources.map((source) => source.cid).toList() ??
+        const <int>[];
+  }
 
   group('6.2 automatic restore on target creation', () {
     test('the same target restores its sources and offsets', () async {
@@ -309,6 +385,304 @@ void main() {
 
       expect(host.nativeDanmakuCount, 1, reason: '原生桶不受外部来源影响');
       expect(host.externalDanmakuCount('BV1source:200'), 1);
+    });
+
+    test(
+      'a half-finished restore never truncates the stored session',
+      () async {
+        await store.save(
+          _session(
+            sources: [
+              _savedSource(cid: 200),
+              _savedSource(bvid: 'BV1other', cid: 300),
+              _savedSource(bvid: 'BV1third', cid: 400),
+            ],
+          ),
+        );
+
+        final controller = build();
+        addTearDown(controller.dispose);
+        await pumpEventQueue();
+        expect(server.cids, [200]);
+
+        // 只恢复完第一个来源，300/400 仍在下载：此时落盘不得只写回前缀。
+        server.complete(0, [_elem()]);
+        await pumpEventQueue();
+        await _settleWrites();
+
+        expect(
+          sink.sessions['$_targetBvid:$_targetCid']!.sources.map(
+            (source) => source.cid,
+          ),
+          [200, 300, 400],
+          reason: '恢复中途落盘必须保留尚未恢复的配置',
+        );
+
+        // 模拟用户此刻退出应用后重进：整本配置仍在，三个来源都能恢复。
+        // 旧控制器已经发出、尚未返回的 300 随 dispose 作废，不再参与断言。
+        controller.dispose();
+        final reopened = build();
+        addTearDown(reopened.dispose);
+        await pumpEventQueue();
+        expect(server.cids, [200, 300, 200]);
+
+        server.complete(2, [_elem(id: 2)]);
+        await pumpEventQueue();
+        expect(server.cids, [200, 300, 200, 300]);
+        server.complete(3, [_elem(id: 3)]);
+        await pumpEventQueue();
+        expect(server.cids, [200, 300, 200, 300, 400]);
+        server.complete(4, [_elem(id: 4)]);
+        await reopened.restoreFuture;
+
+        expect(reopened.sources.map((source) => source.cid), [200, 300, 400]);
+      },
+    );
+
+    test('clearing sources stops the rest of the restore', () async {
+      await store.save(
+        _session(
+          sources: [
+            _savedSource(cid: 200),
+            _savedSource(bvid: 'BV1other', cid: 300),
+          ],
+        ),
+      );
+
+      final controller = build();
+      addTearDown(controller.dispose);
+      await pumpEventQueue();
+      expect(server.cids, [200]);
+
+      // 200 仍在加载时清空：剩余来源不得再被恢复，也不得被重新加回来。
+      controller.clearSources();
+      server.complete(0, [_elem()]);
+      await controller.restoreFuture;
+      await _settleWrites();
+
+      expect(server.cids, [200], reason: '清空后不得再请求下一个来源');
+      expect(controller.sources, isEmpty);
+      expect(controller.snapshotOf('BV1source:200'), isNull);
+      expect(
+        sink.sessions.containsKey('$_targetBvid:$_targetCid'),
+        isFalse,
+        reason: '清空等价于删除该目标会话',
+      );
+    });
+
+    test(
+      'a manual re-add after clear is not clobbered by the stale restore',
+      () async {
+        await store.save(
+          _session(
+            sources: [
+              _savedSource(cid: 200),
+              _savedSource(bvid: 'BV1other', cid: 300),
+            ],
+          ),
+        );
+
+        final controller = build();
+        addTearDown(controller.dispose);
+        await pumpEventQueue();
+        expect(server.cids, [200]);
+
+        controller.clearSources();
+        final manual = controller.addSource(_manualPart);
+        await pumpEventQueue();
+        expect(server.cids, [200, 200]);
+
+        // 旧恢复请求迟到：不得把重新添加的来源改回 cancelled。
+        server.complete(0, [_elem(id: 1)]);
+        await pumpEventQueue();
+        await controller.restoreFuture;
+        expect(
+          controller.sourceByCid(200)!.progress.status,
+          DanmakuSourceStatus.loading,
+        );
+
+        server.complete(1, [_elem(id: 2)]);
+        await manual;
+
+        expect(controller.sourceByCid(200)!.progress.isReady, isTrue);
+        expect(controller.sources, hasLength(1), reason: '被清掉的 300 不得回来');
+        expect(server.cids, [200, 200]);
+      },
+    );
+
+    test(
+      'a reopen right after an unfinished save reads the latest config',
+      () async {
+        await store.save(_session(sources: [_savedSource(cid: 200)]));
+        await _settleWrites();
+
+        // 之后的落盘全部被 gate 挡住：读快照与读队列会出现差异。
+        final gate = Completer<void>();
+        sink.beforeWrite = () => gate.future;
+
+        final first = build();
+        addTearDown(first.dispose);
+        await pumpEventQueue();
+        server.complete(0, [_elem()]);
+        await first.restoreFuture;
+        await pumpEventQueue();
+
+        // 偏移修改已入队但未落盘：底层快照仍是 0。
+        final offsetWrite = first.applyOffset('BV1source:200', 2000);
+        await pumpEventQueue();
+        expect(
+          sink.sessions['$_targetBvid:$_targetCid']!.sources.single.offsetMs,
+          0,
+          reason: '写入被挡在队列里',
+        );
+
+        // 立刻退出再重进：恢复必须等队列，而不是读到旧偏移。
+        first.dispose();
+        final reopened = build();
+        addTearDown(reopened.dispose);
+        await pumpEventQueue();
+        expect(server.cids, [200], reason: '恢复在等写入队列，尚未发请求');
+
+        sink.beforeWrite = null;
+        gate.complete();
+        await pumpEventQueue();
+        expect(server.cids, [200, 200], reason: '读到的必须是刚落盘的最新配置');
+
+        server.complete(1, [_elem(id: 2)]);
+        await reopened.restoreFuture;
+        await offsetWrite;
+
+        expect(reopened.sources.single.cid, 200);
+        expect(reopened.sources.single.offsetMs, 2000, reason: '偏移不得回退');
+        expect(reopened.sources.single.progress.isReady, isTrue);
+      },
+    );
+
+    test(
+      'an old restore round never clears the new round pending list',
+      () async {
+        await store.save(
+          _session(
+            sources: [
+              _savedSource(cid: 200),
+              _savedSource(bvid: 'BV1other', cid: 300),
+            ],
+          ),
+        );
+        await store.save(
+          _session(
+            cid: _nextTargetCid,
+            sources: [
+              _savedSource(bvid: 'BV1four', cid: 400),
+              _savedSource(bvid: 'BV1five', cid: 500),
+            ],
+          ),
+        );
+
+        final controller = build();
+        addTearDown(controller.dispose);
+        await pumpEventQueue();
+        expect(server.cids, [200], reason: '旧目标只恢复了第一条');
+
+        // 旧一轮的 200 还挂在网络上时切换目标：新一轮立刻开始 400。
+        controller.switchTarget(
+          const DanmakuTarget(cid: _nextTargetCid, bvid: _targetBvid),
+        );
+        await pumpEventQueue();
+        expect(server.cids, [200, 400]);
+
+        // 旧一轮此刻才返回：它的 finally 只许清理自己那一轮的 pending，
+        // 不得把新一轮尚未开始的 500 一起抹掉。
+        server.complete(0, [_elem()]);
+        await pumpEventQueue();
+
+        // 新一轮 400 就绪时落盘：必须同时包含尚未开始的 500。
+        server.complete(1, [_elem(id: 2)]);
+        await pumpEventQueue();
+        expect(
+          await storedCids(cid: _nextTargetCid),
+          [400, 500],
+          reason: '旧轮 finally 不得清空新一轮的 _restorePending',
+        );
+
+        server.complete(2, [_elem(id: 3)]);
+        await controller.restoreFuture;
+
+        expect(controller.sources.map((source) => source.cid), [400, 500]);
+        expect(await storedCids(cid: _nextTargetCid), [400, 500]);
+      },
+    );
+
+    test(
+      'removing a pending source keeps it out of the rest of the restore',
+      () async {
+        await store.save(
+          _session(
+            sources: [
+              _savedSource(cid: 200),
+              _savedSource(bvid: 'BV1other', cid: 300),
+            ],
+          ),
+        );
+
+        final controller = build();
+        addTearDown(controller.dispose);
+        await pumpEventQueue();
+        expect(server.cids, [200]);
+
+        // 用户手动把仍在 pending 里的 300 加回来，随后又移除它。
+        final manual = controller.addSource(_manualPart300);
+        await pumpEventQueue();
+        expect(server.cids, [200, 300]);
+        controller.removeSource('BV1other:300');
+        expect(controller.sourceByCid(300), isNull);
+
+        // 手动添加的请求回来：来源已被移除，结果按取消丢弃。
+        server.complete(1, [_elem(id: 2)]);
+        await pumpEventQueue();
+        await manual;
+        expect(controller.sourceByCid(300), isNull);
+
+        // 旧一轮 200 完成后不得再次请求或复活 300。
+        // 断言放在请求序列上而不是 await restoreFuture：回退时会直接以
+        // “多出一次 300 请求”失败，而不是等到超时（§33.13 建议 4）。
+        server.complete(0, [_elem()]);
+        await pumpEventQueue();
+
+        expect(server.cids, [200, 300], reason: '被移除的来源不得被恢复重新请求');
+        expect(controller.sources.map((source) => source.cid), [200]);
+        expect(await storedCids(), [200], reason: '存储中也不得留下 300');
+      },
+    );
+
+    test('a throwing host only fails its own source', () async {
+      await store.save(
+        _session(
+          sources: [
+            _savedSource(cid: 200),
+            _savedSource(bvid: 'BV1other', cid: 300),
+          ],
+        ),
+      );
+
+      final host = _ThrowingHost(_targetCid);
+      final controller = build();
+      addTearDown(controller.dispose);
+      controller.attachPlayback(host);
+      await pumpEventQueue();
+      expect(server.cids, [200]);
+
+      server.complete(0, [_elem()]);
+      await pumpEventQueue();
+      // 宿主抛错后恢复必须继续：300 仍要请求并最终就绪，restoreFuture 不携带异常。
+      expect(server.cids, [200, 300]);
+      server.complete(1, [_elem(id: 2)]);
+      await controller.restoreFuture;
+
+      expect(host.attached, ['BV1source:200', 'BV1other:300']);
+      expect(controller.sourceByCid(300)!.progress.isReady, isTrue);
+      expect(controller.sourceByCid(200)!.progress.isFailed, isTrue);
+      expect(await storedCids(), [200, 300], reason: '两条配置都保留');
     });
 
     testWidgets('the panel shows sources restored in the background', (

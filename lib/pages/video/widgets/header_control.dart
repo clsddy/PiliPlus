@@ -60,7 +60,7 @@ import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
 import 'package:easy_debounce/easy_throttle.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
@@ -175,6 +175,17 @@ mixin TimeBatteryMixin<T extends StatefulWidget> on State<T> {
   }
 }
 
+/// 举报请求的发送端口：参数即真实请求体的 `cid` 与 `dmid`。
+///
+/// 默认实现调用 `DanmakuHttp.danmakuReport`；测试注入同签名的记录器，
+/// 即可断言外部/原生条目实际发出去的参数，不触发任何网络请求。
+typedef DanmakuReportSender = Future<LoadingState<void>> Function({
+  required int cid,
+  required int dmid,
+  required int reason,
+  String? content,
+});
+
 class HeaderControl extends StatefulWidget {
   const HeaderControl({
     required this.isPortrait,
@@ -242,32 +253,70 @@ class HeaderControl extends StatefulWidget {
     }
   }
 
+  /// 举报请求的发送端口：默认直接调用 [DanmakuHttp.danmakuReport]。
+  ///
+  /// 抽出这一层是为了让“外部条目用来源 CID、原生条目回退目标 CID”能断言到
+  /// **真实请求参数**，而不是只断言回调收到的对象（§33 P2）。
+  static DanmakuReportSender danmakuReportSender = _defaultDanmakuReportSender;
+
+  static Future<LoadingState<void>> _defaultDanmakuReportSender({
+    required int cid,
+    required int dmid,
+    required int reason,
+    String? content,
+  }) => DanmakuHttp.danmakuReport(
+    cid: cid,
+    id: dmid,
+    reason: reason,
+    content: content,
+  );
+
+  /// 把已解析的 [DanmakuInteractionTarget] 映射为举报请求并发送。
+  ///
+  /// 举报路径的 CID 与弹幕 ID 只在这里取值，不再从 extra 重新推导；
+  /// 原生条目的回退已在 [DanmakuInteractionTarget.of] 内完成。
+  @visibleForTesting
+  static Future<LoadingState<void>> submitDanmakuReport({
+    required DanmakuInteractionTarget target,
+    required int reason,
+    String? content,
+  }) => danmakuReportSender(
+    cid: target.cid,
+    dmid: target.id,
+    reason: reason,
+    content: content,
+  );
+
+  /// 举报一条视频弹幕。
+  ///
+  /// 只接收已解析的 [DanmakuInteractionTarget] 与发送者 mid，**不接收
+  /// [VideoDanmaku]**：作用域内因此不存在 `sourceCid`，结构上无法把来源 CID
+  /// 重算成目标 CID（§35.11）。CID 与弹幕 ID 的唯一来源是 [target]。
   static Future<void> reportDanmaku(
     BuildContext context, {
-    required VideoDanmaku extra,
+    required String mid,
+    required DanmakuInteractionTarget target,
     required PlPlayerController ctr,
   }) {
     if (Accounts.main.isLogin) {
       return autoWrapReportDialog(
         context,
-        mid: () => int.parse(extra.mid),
+        mid: () => int.parse(mid),
         ReportOptions.danmakuReport,
         withContent: ReportOptions.danmakuReportCheck,
         contentRequired: ReportOptions.danmakuReportCheck,
         (reasonType, reasonDesc, banUid) {
           if (banUid) {
             final filter = ctr.filters;
-            if (filter.dmUid.add(extra.mid)) {
+            if (filter.dmUid.add(mid)) {
               filter.count++;
               GStorage.localCache.put(LocalCacheKey.danmakuFilterRules, filter);
             }
-            DanmakuFilterHttp.danmakuFilterAdd(filter: extra.mid, type: 2);
+            DanmakuFilterHttp.danmakuFilterAdd(filter: mid, type: 2);
           }
-          return DanmakuHttp.danmakuReport(
+          return submitDanmakuReport(
+            target: target,
             reason: reasonType,
-            // 外部条目用来源 CID；原生条目没有来源身份，回退目标 CID。
-            cid: extra.sourceCid ?? ctr.cid!,
-            id: extra.id,
             content: reasonDesc,
           );
         },
@@ -1596,7 +1645,8 @@ class HeaderControlState extends State<HeaderControl>
             ).then((_) => item.expired = true),
             onReport: (target) => HeaderControl.reportDanmaku(
               context,
-              extra: extra,
+              mid: extra.mid,
+              target: target,
               ctr: plPlayerController,
             ),
           ),

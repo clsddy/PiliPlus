@@ -86,6 +86,30 @@ class _DelayedSink implements DanmakuSessionSink {
   Map<String, DanmakuTargetSession> get sessions => Map.unmodifiable(_sessions);
 }
 
+/// 只挂起第一次写入、其余直通的 sink：复现“旧快照迟到落盘”的竞争。
+class _OneShotGateSink implements DanmakuSessionSink {
+  _OneShotGateSink(this.gate);
+
+  final Completer<void> gate;
+  final Map<String, DanmakuTargetSession> _sessions = {};
+  int writeCount = 0;
+  int _attempts = 0;
+
+  @override
+  DanmakuSessionBook read() => DanmakuSessionBook(_sessions);
+
+  @override
+  Future<void> write(DanmakuSessionBook book) async {
+    if (++_attempts == 1) await gate.future;
+    writeCount++;
+    _sessions
+      ..clear()
+      ..addAll(book.sessions);
+  }
+
+  Map<String, DanmakuTargetSession> get sessions => Map.unmodifiable(_sessions);
+}
+
 class _SegmentServer {
   final List<int> requested = [];
   final List<Completer<LoadingState<DmSegMobileReply>>> pending = [];
@@ -312,6 +336,31 @@ void main() {
       },
     );
 
+    test('a stalled first write never lets an older snapshot win', () async {
+      // 队列必须严格 FIFO：给写入加超时会让被挡住的旧快照在超时后“放手”，
+      // 新快照先落盘、旧快照后落盘，最终被旧值覆盖（§35.11 复核复现）。
+      final gate = Completer<void>();
+      final gated = _OneShotGateSink(gate);
+      final gatedStore = DanmakuSessionStore(sink: gated);
+
+      final older = gatedStore.save(session(sources: [source(cid: 200)]));
+      // 挂住时间超过任何“写入超时”阈值：一旦实现里塞了超时，这里就会放行。
+      await Future<void>.delayed(const Duration(milliseconds: 2400));
+      final newer = gatedStore.save(
+        session(sources: [source(bvid: 'BV1newer', cid: 300)]),
+      );
+
+      gate.complete();
+      await Future.wait([older, newer]);
+
+      expect(gated.writeCount, 2, reason: '两次写入都必须真正落盘');
+      expect(
+        gated.sessions[targetKey()]!.sources.single.cid,
+        300,
+        reason: '迟到的是旧快照，最终存储必须是新快照',
+      );
+    });
+
     test('clearing sources deletes the stored session', () async {
       final server = _SegmentServer();
       final controller = DanmakuMergeController(
@@ -334,6 +383,19 @@ void main() {
       }
 
       expect(sink.sessions.containsKey(targetKey()), isFalse);
+    });
+
+    test('readLatest waits for an unfinished save', () async {
+      const target = DanmakuTarget(cid: 100, bvid: 'BV1target');
+      final save = store.save(session(cid: 100));
+
+      // 写入被挂起时，同步读取只能看到旧快照。
+      expect(store.read(target), isNull);
+
+      final latest = await store.readLatest(target);
+      expect(latest, isNotNull, reason: 'readLatest 必须等队列排空');
+      expect(latest!.sources.single.cid, 200);
+      await save;
     });
 
     test('a failing sink never breaks the queue', () async {

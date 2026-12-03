@@ -79,6 +79,9 @@ class DanmakuSessionStore {
   static int _issued = 0;
   static int _applied = 0;
 
+  /// 尚未完成的写入任务数（含失败任务），用于判断“需要等队列”。
+  static int _inFlight = 0;
+
   /// 读取单个目标；存储不可用或条目损坏时返回 null（不影响播放）。
   DanmakuTargetSession? read(DanmakuTarget target) {
     try {
@@ -86,6 +89,21 @@ class DanmakuSessionStore {
     } catch (_) {
       return null;
     }
+  }
+
+  /// 读取单个目标，先等待应用级写入队列排空。
+  ///
+  /// 自动恢复必须走这里：[read] 直接读底层快照，而落盘是 fire-and-forget，
+  /// “来源成功或改偏移后立刻退出再重进”会读到尚未写入的旧配置。
+  /// 队列内部已吞掉异常，等待本身不会抛出。
+  ///
+  /// 没有在途写入时不触碰静态链：队列是跨实例共享的，空闲链条可能在上一个
+  /// 调用方（例如 widget 测试的 fake async 区）之外完成，等待它没有意义。
+  Future<DanmakuTargetSession?> readLatest(DanmakuTarget target) {
+    if (_inFlight == 0) {
+      return Future<DanmakuTargetSession?>.value(read(target));
+    }
+    return _tail.then((_) => read(target));
   }
 
   /// 保存一个目标会话；来源为空时删除该目标。
@@ -98,23 +116,25 @@ class DanmakuSessionStore {
 
   Future<void> _enqueue(void Function(DanmakuSessionBook book) mutate) {
     final revision = ++_issued;
+    _inFlight++;
     final task = _tail.then((_) async {
-      // 已有更新的修订落盘：旧快照不得把新值覆盖回去。
-      if (revision < _applied) return;
-      final DanmakuSessionBook book;
       try {
-        book = _sink.read();
-      } catch (_) {
+        // 已有更新的修订落盘：旧快照不得把新值覆盖回去。
+        if (revision < _applied) return;
         // 读取失败多半是存储不可用：此时写入会抹掉既有会话，直接跳过。
-        return;
-      }
-      mutate(book);
-      book.trim(maxTargets);
-      try {
+        final book = _sink.read();
+        // 校验/裁剪与读写一样必须被兜住：同步异常会让静态链进入 error，
+        // 后续 `.then` 不再执行，与“队列永不中断”的约定相反。
+        mutate(book);
+        book.trim(maxTargets);
+        // 严格 FIFO：写入必须等到底。给 write 加超时会让迟到的旧快照
+        // 在新快照之后落盘，直接造成“旧覆盖新”（§35.11）。
         await _sink.write(book);
         if (revision > _applied) _applied = revision;
       } catch (_) {
-        // 写入失败只影响下次恢复，不阻塞合并或播放。
+        // 失败只影响本次落盘，不阻塞合并或播放，下次改动会再次写入。
+      } finally {
+        _inFlight--;
       }
     });
     // 任务内部已吞掉异常，这里只是让链条继续可用。

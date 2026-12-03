@@ -2602,3 +2602,885 @@ openspec validate add-multi-source-danmaku --type change --strict --no-interacti
 
 1. 在真机上确认“退出应用→重进同一 CID”能恢复来源与偏移，并确认同 BV 另一 P 不会串配置（30.9 未验证项）。
 2. 7.3 压力项补“多来源恢复”的时长与内存观测：当前恢复是顺序的，来源多时会明显长于批量并发加载。
+
+---
+
+## §31 6.x 独立复核（2026-12-02）
+
+> 本节是独立复核结论；**§30 的“6.1～6.4 未发现阻塞问题”被本节推翻，保留历史记录**。复核时工作区无未提交改动，临时复现用例运行后已删除，未把复核用例混入交付。
+
+### 31.1 复核结论
+
+| 任务 | 独立结论 | 依据 |
+|---|---|---|
+| 6.1 | **建议通过**（存储/编解码/写入队列/LRU 自身范围） | 11 例存储用例通过；全局静态队列、修订号、逐条校验和“只存元数据”有代码与测试；`read` 不等待写入队列属于 6.2 的消费时序风险，见 31.5 |
+| 6.2 | **不通过（阻塞）** | 两个可复现缺陷：恢复中途落盘会截断尚未恢复的来源；清空来源不会取消正在进行的恢复，剩余来源会被重新加入 |
+| 6.3 | **建议通过（自动化范围）** | 外部 item 字段与原文用例通过；屏幕列表 CID/撤回决策有 3 例；副标题与 `reportDanmaku` 仍只有代码证据 |
+| 6.4 | **建议通过（自动化范围）** | 9 例动作集 + 5 例交互全部使用 mock；外部来源 CID/原始 ID、原生回退和外部隐藏撤回均有断言；真实写接口未调用 |
+
+**6.x 整体不放行**。`tasks.md` 的 6.1～6.4 复选框本轮未改动；建议先修 31.3、31.4 并补回归用例，再重新复核 6.2（以及受影响的 6.1 读取时序）。
+
+### 31.2 独立命令与真实结果
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge test/plugin/pl_player -r compact` | **+168 全过**（133 基线 + 5.x 新增 + 6.x 新增；与报告 154+14 一致） |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | **+213 -2**；2 例固定为既有 `deleted_account_test.dart`：`late account changes cannot recreate a deleted account`、`delete tombstone is active before asynchronous deletion completes` |
+| `flutter analyze --no-pub` | **38 issues，0 error**（全部为既有 info，与基线一致） |
+| `dart format --output=none --set-exit-if-changed`（26 文件） | **0 changed** |
+| `openspec validate add-multi-source-danmaku --type change --strict --no-interactive` | **valid** |
+
+复核临时用例（已删除，不在仓库中）：
+
+```text
+# 1) 恢复中途落盘
+stored sources after first restore: [200]
+Expected: [200, 300, 400]
+
+# 2) 恢复中清空
+calls after clear: [200, 300], sources: [300]
+Expected: calls [200], sources []
+
+# 3) read 绕过未完成写入
+read bypasses a pending save  ...  All tests passed
+# 断言：store.save(session) 尚未完成时，store.read(target) 返回 null（旧快照）
+```
+
+### 31.3 阻塞缺陷 A：恢复逐条落盘会截断未恢复来源
+
+**代码路径**：`controller.dart` 的 `_restore()` 从 `sessionStore.read(target)` 得到完整会话后，逐条 `await addSource(...)`；`addSource()` 成功或失败都会调用 `_persistSession()`（约 237～256 行），而 `_persistSession()` 用**当前 `sources`** 构造 `DanmakuTargetSession` 并异步保存（约 406～415 行）。恢复开始时 `sources` 是空的，因此第一条恢复成功时只写回第一条；若进程在后续来源下载期间退出，或后续恢复被中断，存储中只剩已恢复的前缀。
+
+**复现**：预置目标会话 3 个来源（200/300/400），让 200 先完成、300 仍挂起；在 200 成功后检查 sink，实际：
+
+```text
+stored sources after first restore: [200]
+```
+
+期望仍保留 `[200, 300, 400]`。这不是测试夹具问题：`session_restore_test` 的 partial-failure 用例只在**全部恢复结束**后断言 3 条，没有覆盖“恢复一半退出/落盘”的中间态；生产上大来源恢复耗时较长，用户退出或系统回收进程时就会丢配置。
+
+**修复方向（建议）**：恢复期间不要用当前前缀覆盖整本会话；把尚未处理的 saved sources 与 `sources` 合并后再持久化，或恢复期间暂停持久化、结束时一次性写入完整集合。清空/移除与恢复并发时同样要合并，不能简单“最后写入覆盖”。补用例：恢复第一个来源成功后立刻杀掉/丢弃控制器，重进仍能恢复剩余来源；恢复失败后进程退出也不能丢后面的配置。
+
+### 31.4 阻塞缺陷 B：清空来源不会取消恢复循环
+
+**代码路径**：`_restore()` 只在每轮开始时检查 `_disposed`、`_generation` 和 `_target.cid`（约 376～380 行）；`clearSources()` 取消来源 token、清空 `sources` 并落盘（约 325～338 行），但**没有递增 generation，也没有恢复专用的取消标记**。当前 `addSource` 因 token 取消返回后，`_restore` 的循环仍继续处理下一个 saved source；`sourceById` 已被清空，于是剩余来源又被重新加入。`view.dart` 的 `_confirmClear()`（约 1288～1316 行）直接调用 `clearSources()`，没有先取消恢复。
+
+**复现**：预置 200/300 两个来源，200 仍在加载时调用 `controller.clearSources()`，再完成 200；实际：
+
+```text
+calls after clear: [200, 300], sources: [300]
+```
+
+期望不再请求 300，`sources` 为空。清空是 4.4 的明确管理操作，恢复又属于规格“来源加载、索引和恢复 SHALL 分段推进并允许取消”（`specs/multi-source-danmaku/spec.md` 第 222 行）的范围；当前实现让清空在恢复期间失效。
+
+**修复方向（建议）**：引入恢复 epoch / restore token；`clearSources()`（以及需要终止恢复的显式操作）递增 epoch 或取消 token，`_restore` 在 `await addSource` 返回后、启动下一轮前都检查；必要时让 `clearSources()` 也取消 `_restoreFuture` 的后续工作。补用例：恢复第一个来源期间清空，断言不再请求第二个来源、`sources` 为空、存储中目标会话被删除；再补“清空后手动添加来源不会被旧恢复覆盖”。
+
+### 31.5 非阻塞但需在 6.2 一并处理的时序风险
+
+1. **`read()` 不等待静态写入队列**：`session_store.dart` 的 `read()` 直接 `_sink.read()`（83～89 行），而 `_persistSession()` 是 fire-and-forget。临时用例已证明 `save()` 未完成时 `read()` 返回旧快照。快速“添加来源→退出→立即重进”或“修改偏移→重建控制器”可能恢复旧配置；不必把它单独升级为阻塞，但修复 31.3 时应让恢复读取经过写入队列，或提供 `readLatest()` 并 await 队列。
+2. **`_enqueue` 只捕获 `read/write`**：`mutate(book)` 和 `book.trim()` 在 try 外（约 111～114 行）；同步异常会让静态 `_tail` 进入 error，后续 `.then` 不再执行，和“永不中断”的注释不一致。正常校验数据不应抛错，但应把同步步骤也包进 catch，或给 `_tail` 挂兜底。
+3. **读取不裁剪 LRU**：`trim()` 只在写入时执行；旧数据或手工写入可让 `read()` 返回超过 20 个目标。若规格的“最近 20 个”只约束写入可接受，否则读取也应裁剪。
+4. **`sourceCid ?? targetCid` 回退**：`DanmakuInteractionTarget.of` 与 `header_control.reportDanmaku` 都采用该表达式。生产 `view.dart` 的外部条目同时写入 `sourceId` 与 `sourceCid`，正常不会为空；但外部 item 若 `sourceId` 非空而 `sourceCid` 为空，会退回目标 CID，违反“不使用当前目标 CID”。建议在构造/解析处断言，或对外部且无 `sourceCid` 的条目拒绝写请求并补异常用例。
+5. **真实 `LocalCacheDanmakuSessionSink`、PiP 恢复重附着、真机退出重进**仍未自动化，继续由 7.2/7.3 承担；本轮不以代码证据替代真机结论。
+
+### 31.6 门禁结论
+
+**6.1** 的存储实现与用例自身通过；**6.2 因 31.3、31.4 两个可复现缺陷不通过**；**6.3/6.4** 的自动化证据通过，保留 31.5 第 4 条与真实写接口未测的限制。**6.x 整体不放行，6.2 复选框保持未勾选**；修复后需重跑 31.2 的全部命令，并新增“恢复一半退出不截断”“清空取消恢复”“未完成保存后立即重进读取最新”三类回归。
+
+---
+
+## §32 6.2 阻塞修复与回归（2026-12-02）
+
+> 本节回应 §31.3、§31.4，并一并处理 §31.5 第 1、2 条与一处同源的修订号撞号。本轮**改动了生产代码**（§31 只补了文档），`tasks.md` 的 6.x 仍未勾选，等待独立复核。
+
+### 32.1 范围与改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `lib/pages/video/danmaku_merge/controller.dart` | 恢复 epoch（`_restoreEpoch`）、恢复剩余项（`_restorePending`）与落盘合并（`_sessionSources`）、来源修订号改为单调序列（`_revisionSeq`） |
+| `lib/pages/video/danmaku_merge/session_store.dart` | 新增 `readLatest()` 与在途计数 `_inFlight`；`_enqueue` 把 `mutate` / `trim` 纳入同一 `catch` |
+| `test/pages/video/danmaku_merge/session_restore_test.dart` | +4 例（恢复一半不截断 / 清空终止恢复 / 清空后手动重加不被旧恢复覆盖 / 未完成保存后重进读最新） |
+| `test/pages/video/danmaku_merge/session_store_test.dart` | +1 例（`readLatest` 等队列） |
+
+### 32.2 §31.3 修复：恢复期间的落盘改为合并
+
+恢复开始时把“尚未开始恢复”的已保存来源留在 `_restorePending`，循环每轮 `removeAt(0)` 消费一条；`_persistSession()` 不再直接用当前 `sources`，而是 `_sessionSources()`：当前来源 + 剩余项，按 CID 去重。
+
+- 为什么不是“恢复期间不落盘”：设计第 12 节要求成功/失败/偏移/移除/清空都落盘，暂停会连带丢掉用户在此期间改的偏移。
+- 为什么只并入“剩余项”而不是整本旧会话：用户清空或移除的来源必须真的消失。清空时 `_restorePending` 被置空，落盘即为空列表，`DanmakuSessionBook.upsert` 据此删除该目标。
+- 去重按 CID（`_upsertSource` 与解码校验的判重键一致），因此“恢复期间用户手动添加同一来源”不会写两条。
+
+**与 §31.3 复现同一路径的实测值**（预置 200/300/400，只完成 200 后读存储）：
+
+```text
+stored sources after first restore: [200, 300, 400]   // §31.3 修复前为 [200]
+```
+
+### 32.3 §31.4 修复：恢复 epoch 让清空真正终止循环
+
+`generation` 只表达“目标变了”，而清空是同一目标内的管理操作，因此新增独立的 `_restoreEpoch`：
+
+- `clearSources()`、`switchTarget()`、`dispose()` 都 `_restoreEpoch++` 并丢弃 `_restorePending`；
+- `_restore()` 在**每次 `await addSource()` 返回后、启动下一条前**都过 `_isRestoreCurrent(generation, epoch, target)`（`_disposed` / generation / epoch / target.cid 四者全等）；
+- `finally` 里用 `identical` 只清理自己那一轮，避免切目标后旧轮把新一轮的 `_restorePending` 清掉。
+
+`view.dart` 的 `_confirmClear()` 无需改动：清空的语义现在由 `clearSources()` 自身保证。
+
+**与 §31.4 复现同一路径的实测值**（预置 200/300，200 加载中清空）：
+
+```text
+calls after clear: [200], sources: []                 // §31.4 修复前为 [200, 300] / [300]
+```
+
+### 32.4 顺带处理（原 §31.5 第 1、2 条 + 修订号撞号）
+
+1. **`readLatest()`**：`_restore()` 改用它，先等应用级写入队列再读，覆盖“改偏移/来源成功 → 退出 → 立刻重进读旧快照”。实现上**只在有在途写入时才碰静态链**（`_inFlight > 0`），否则直接返回 `read()`：静态 `_tail` 是跨实例共享的，空闲链条可能在上一个调用方（widget 测试的 fake async 区）之外完成，等它没有语义收益，反而会挂住 `pump`。
+2. **`_enqueue` 兜底**：`mutate(book)` 与 `book.trim()` 移入 `try`，与“队列永不中断”的注释一致；读取失败仍然跳过本次写入（不会用空书覆盖既有会话）。
+3. **修订号改为单调序列**：原实现按来源 `+1`，清空或移除后重新添加会重新从 1 计数，与仍在途的旧任务撞号——`isCurrent()` 误判为“当前”，把新来源的状态覆盖成 `cancelled`。改为 `++_revisionSeq` 后，`revisionOf()` 的对外语义（单调递增）不变。
+
+### 32.5 新增用例
+
+| 用例 | 断言要点 |
+|---|---|
+| `a half-finished restore never truncates the stored session` | 只完成 200 时存储仍为 `[200,300,400]`；随后重进能把三条全部恢复 |
+| `clearing sources stops the rest of the restore` | 清空后 `server.cids == [200]`、`sources` 为空、`snapshotOf` 为空、存储中该目标被删除 |
+| `a manual re-add after clear is not clobbered by the stale restore` | 清空后手动重加 200，旧恢复结果迟到时新来源仍是 `loading`（覆盖为 `cancelled` 即失败），被清掉的 300 不回来 |
+| `a reopen right after an unfinished save reads the latest config` | 偏移写入被 `beforeWrite` 挡住时同步读仍为 0，重进恢复后取到 2000 |
+| `readLatest waits for an unfinished save`（store 层） | 同步 `read()` 为 `null`，`readLatest()` 返回刚保存的会话 |
+
+### 32.6 变异验证（证明新用例有牙）
+
+| 变异 | 结果 |
+|---|---|
+| `_persistSession` 改回 `sources.toList()`（去掉合并） | `a half-finished restore never truncates...` 失败，其余通过 |
+| `_isRestoreCurrent` 去掉 `_restoreEpoch == epoch` | `clearing sources stops...` 与 `a manual re-add after clear...` 均失败（前者等在 `restoreFuture` 上超时） |
+| 修订号改回 `(_revisions[sourceId] ?? 0) + 1` | `a manual re-add after clear...` 失败：`Expected: loading / Actual: cancelled` |
+
+### 32.7 命令与真实结果
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge test/plugin/pl_player -r compact` | **+173 全过**（§31 的 168 + 本轮 5 例） |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | **+218 -2**；2 例仍是既有 `deleted_account_test.dart`（`late account changes cannot recreate a deleted account`、`delete tombstone is active before asynchronous deletion completes`） |
+| `flutter analyze --no-pub` | **38 issues，0 error**（与基线一致） |
+| `dart format --output=none --set-exit-if-changed`（本轮 4 个改动文件） | **0 changed** |
+| `openspec validate add-multi-source-danmaku --type change --strict --no-interactive` | **valid** |
+
+### 32.8 偏差与限制
+
+1. 全仓 `dart format lib test` 报 1 个**既存**漂移文件 `lib/pages/video/introduction/pgc/controller.dart`（本轮未触碰，与 26 文件基线口径不同是因为本次扫了全仓）；已按基线口径只校验本轮改动文件。
+2. `readLatest()` 的 `_inFlight == 0` 快路径是**观测到的事实约束**而非规避：widget 测试的 fake async 区里若真有在途写入，等待静态链会挂住 `pump`。现有 widget 用例都直接预置数据，未触发；若将来要在 fake async 下测“恢复等待落盘”，应显式用 `tester.runAsync`。
+3. 恢复仍是**顺序**的（未改并发）：来源多时总时长随条数线性增长，7.3 的性能观测口径不变。
+4. `_restorePending` 只覆盖“尚未开始”的来源；已失败来源留在 `sources` 里照常合并，因此“失败后退出”不会丢配置（`a partially failed restore isolates the failing source` 仍通过）。
+5. 真实 `LocalCacheDanmakuSessionSink`、PiP 重附着、真机“退出→重进”仍未自动化，继续由 7.2/7.3 承担。
+6. §31.5 第 3、4 条（读取不裁剪 LRU、外部 `sourceCid` 为空回退目标 CID）本轮**未处理**，维持非阻塞风险记录。
+
+### 32.9 勾选建议
+
+`6.1`/`6.3`/`6.4` 维持 §31 的“建议通过”；`6.2` 由“不通过”改为**待独立复核**：两项阻塞已有代码修复、5 条回归与 3 组变异证据，但按 §31 的口径，复核结论不由修复方给出。建议复核重点：两个新用例能否真正拦住回退；恢复期间 `removeSource`/`applyOffset` 与合并逻辑组合后的存储内容是否符合预期。`tasks.md` 的 6.x 复选框本轮**未勾选**。
+
+---
+
+## §33 第十四轮独立复核：6.2 阻塞修复复核（2026-12-02）
+
+> 本节由未参与 6.x 实现的独立评审追加，只读复核，**未修改生产代码、测试与 `tasks.md` 复选框**。§31、§32 原文完整保留（含其失败记录与未验证项），本节只追加结论。
+> 本轮临时复现用例 `test/pages/video/danmaku_merge/zz_review_tmp_test.dart`（13 例）运行后已删除；生产代码改动仅用于变异验证，每次均从 sha256 备份还原并复核校验和（见 33.4）。最终 `git status` 回到 §32 的 5 个文件。
+
+### 33.1 复核方法与边界
+
+- 先按顺序读 proposal / design / 两份 spec / tasks / EXECUTION_GUIDE / verification（§30～§32）。
+- 再读工作区差异（`git diff`）：`controller.dart` +88、`session_store.dart` +40、`session_restore_test.dart` +186、`session_store_test.dart` +13、`verification.md` +175。
+- 独立复现：不复用 §32 的用例，按 §31.3/§31.4 的描述重写夹具（自建 `_Server`/`_sink`），并对 `_sessionSources()` 做 7 组组合攻击。
+- 变异验证：3 组指定变异 + 2 组附加变异（`finally` 的 `identical`、`readLatest`），逐一记录失败用例与断言。
+- 未重审 1.x～5.x；未调用真实点赞/举报/撤回；未跑 `pub get`；未做真机/PiP/真实 `localCache`（仍为未验证）。
+
+### 33.2 A. 任务结论表
+
+| 任务 | 结论 | 代码与测试证据 |
+|---|---|---|
+| 6.1 会话存储 | **通过** | `session_store.dart:76-141` 静态 `_tail`/`_issued`/`_applied`/`_inFlight` + 读-改-写全在队列内；`model.dart:444-526` `DanmakuSessionBook` 版本化/逐条校验/LRU；`readLatest` 新增（`:102-107`）。11 例存储用例全过；变异「实例队列」在 §30 已被抓；本轮新增实测：`read()` 绕过入队写入、`readLatest()` 等待（33.6 R4）。 |
+| 6.2 自动恢复 | **通过** | `controller.dart:391-432` `_scheduleRestore/_restore/_isRestoreCurrent`、`_restoreEpoch`（`:81`）、`_restorePending`（`:87`）、`_sessionSources`（`:469-478`）；`clearSources/switchTarget/dispose` 各递增 epoch（`:150/350/370`）。§31.3、§31.4 两个阻塞已独立复现为**已修复**（33.3），7 组组合攻击无缺陷（33.5）。 |
+| 6.3 来源字段消费 | **通过（自动化范围）** | `pages/danmaku/view.dart:148-190` 三字段同源于一个 `sourceRef`、正文用 `e.content`；`external_render_fields_test` 通过。副标题仍只有代码证据（`:1569-1579`），见 33.10-3。 |
+| 6.4 来源 CID 交互 | **通过（自动化范围）** | `danmaku_interaction.dart:32-40` 解析器、`header_control.dart:1585-1601` 列表、`pl_player/view/view.dart:2297-2306` 点击菜单；9+5 例 mock 全过。**但举报路径未被这些断言约束**（33.10-4），记为中级问题。 |
+
+6.x 整体：**可放行**（见 33.14/33.15），附 2 项进入 7.x 前建议处理、1 项测试缺口。
+
+### 33.3 §31.3 / §31.4 独立复现（本轮实跑）
+
+复现夹具与 §32 不同（自建 server/sink，按 §31 描述设置 200/300/400），输出为实测打印：
+
+```text
+# R1（§31.3）：预置 200/300/400，只让 200 完成
+R1 stored after first restore: [200, 300, 400]      # §31 修复前为 [200]
+# 随后 dispose 重进：calls [200, 300, 200] → 300 → 400，三条全部 ready
+# 断言 reopened.sources == [200,300,400]、三条均 isReady —— 通过
+
+# R2（§31.4）：预置 200/300，200 加载中 clearSources()
+R2 calls after clear: [200]                        # §31 修复前为 [200, 300]
+# 断言 sources 为空、snapshotOf('BV1source:200') 为 null、存储中该目标键消失 —— 通过
+```
+
+结论：§32.2、§32.3 的两项修复在**独立夹具**下同样成立，不是用例与实现共谋的结果。
+
+### 33.4 变异验证（证明新用例有牙）
+
+每次变异前备份、变异后还原并比对 sha256（controller `df9169aa…`、session_store `865d1d2b…`，还原后完全一致）。命令均为 `flutter test --no-pub test/pages/video/danmaku_merge -r expanded`。
+
+| # | 变异 | 失败用例（实测） | 失败断言/现象 |
+|---|---|---|---|
+| 1 | `_persistSession` 改回 `sources.toList()` | `session_restore_test: a half-finished restore never truncates the stored session`；同时我的 R1 也失败 | `Expected: [200, 300, 400] / Actual: [200]`（精确命中 §31.3 症状） |
+| 2 | `_isRestoreCurrent` 去掉 `_restoreEpoch == epoch` | `clearing sources stops the rest of the restore`、`a manual re-add after clear is not clobbered by the stale restore`；我的 R2、R3d 同样失败 | 两例都是 **30s 超时**（`await restoreFuture` 等不到结束），不是断言失败 |
+| 3 | 修订号改回 `(_revisions[sourceId] ?? 0) + 1` | `a manual re-add after clear is not clobbered by the stale restore` | `Expected: loading / Actual: cancelled`（精确） |
+| 4（附加） | `finally` 去掉 `identical` 判断（无条件 `_restorePending = null`） | **仓库现有用例无一失败**；仅我的 R3e 精确断言失败 | 我的断言：切目标后新一轮 400 就绪、500 未开始时存储为 `[400]`（期望 `[400,500]`），即**新目标会话被旧轮 finally 瞬时长截断** |
+| 5（附加） | `readLatest` 改为直接 `read(target)` | `a reopen right after an unfinished save reads the latest config`（`Expected: [200] / Actual: [200,200]`）、`readLatest waits for an unfinished save`（`Expected: not null / Actual: <null>`） | 两例精确命中 |
+
+结论：
+- 指定的 3 组变异**都会被抓**，且 1、3 是精确断言，2 是超时（见 D 的第 2 条评价）。
+- **`identical` 保护分支目前没有任何回归测试**：把它删掉，仓库 170 例全绿，只有临时断言能发现瞬时长截断。当前代码是对的，但这是本轮唯一“实现正确、测试未保护”的点（问题 P3）。
+
+### 33.5 `_sessionSources()` 与并发操作组合（逐项结论）
+
+| 项 | 操作 | 实测结果 | 结论 |
+|---|---|---|---|
+| a | 恢复中 `removeSource(已就绪 200)`（300 仍在加载） | `sources=(300) stored=[300]`；200 不再回到存储 | 正确：不复活已移除来源，不截断正在加载的 300 |
+| b | 恢复中 `applyOffset(200, 5000)` | `stored=(200:5000, 300:0)`，200 就绪后仍为 5000 | 正确：不丢偏移、旧值不覆盖新值 |
+| c1 | 恢复中手动 `addSource(同一 CID 200)` | `sources=(200,300) stored=[200,300]` | 正确：无重复 CID；旧恢复结果按 cancelled 丢弃，手动任务胜出 |
+| c2 | 恢复中手动 `addSource(新 CID 500)` | `stored=[200,500,300]` | 正确（集合正确）；顺序变为“当前 + 剩余”，与保存顺序不同，规格未约束顺序，仅记录 |
+| d | 清空后立刻手动重加 200 | `calls=[200,200]`、`stored=[200]` | 正确：被清掉的 300 不复活，旧恢复不写回 |
+| e1 | 恢复中 `switchTarget(101)` | `old=[200,300] next=[400,500] calls=[200,400,500]`；且 400 就绪临界点存储为 `[400,500]` | 正确：旧目标不截断、新目标不串入旧来源、300 不续跑（`identical` 变异下此临界点会退化为 `[400]`） |
+| e2 | 恢复中 `dispose()` | `stored` 保持 `[200,300]`、`calls=[200]` | 正确：无迟到写入、无异常 |
+| f | 全部恢复完成后的存储内容与顺序 | `order=(200:2000, 300:-1000, 400:0)`、bvid 顺序一致 | 正确：内容/偏移/顺序与保存一致 |
+| g | 失败来源保留与下次重试 | 300 失败后 `stored=[200,300]`；重进 `calls=[200,300,200,300]` | 正确：失败配置保留、下一轮整轮重试、无定时重试 |
+
+未发现「截断 / 复活 / 旧目标来源写入新目标 / 丢偏移 / 重复 CID」五类缺陷。
+
+### 33.6 `readLatest` / `_inFlight` 审查
+
+- **静态队列跨实例语义**：`_tail`/`_issued`/`_applied`/`_inFlight` 均为 static，两个 `DanmakuSessionStore` 实例共享同一条链与同一组计数，符合设计 §14「不能仅在各控制器实例内部串行」（`session_store.dart:76-83`）。
+- **`_inFlight == 0` 快路径是否可能读到未落盘数据**：实测不会。`_enqueue` 在**调用栈内同步**执行 `_inFlight++`，而 `_persistSession` → `_saveSession` → `save` → `_enqueue` 之间没有 await，因此「落盘刚发起 → 立刻重进读」时计数必然 >0。R4 实测：`save()` 刚返回 future 时 `read()` 为 `null`，`readLatest()` 会挂起直到 gate 放行再返回新值。
+- **是否越过「已入队未执行」的写入**：不会，同上；R4 的 `resolved == false` 断言覆盖了这一点。
+- **队列同步异常是否让 `_inFlight` 永久 >0**：`mutate`/`trim` 已移入 `try`，`finally` 必减；读失败、写失败、修订号跳过三条路径实测都能回落（R7 第一例：失败 sink 之后 `readLatest` 2s 内返回，未挂死）。
+- **残留风险（低）**：若 `_sink.write` 永不完成，`_inFlight` 停在 >0、`_tail` 永不 resolve，`readLatest` 无超时 → **所有实例的自动恢复都会永久停摆**（R7 第二例实测 `TimeoutException`）。真实 `LocalCacheDanmakuSessionSink` 是 Hive `put`，正常会完成，故不阻塞；但这是「一个挂死的写拖死全部恢复」的单点，建议 7.3 观察或给 `readLatest` 加兜底超时。
+- **fire-and-forget 是否仍可能旧覆盖新**：不会。快照在 `_persistSession()` 调用时同步生成并同步入队，入队顺序 == 内容顺序；队列内 `read → mutate → write` 串行且 `revision < _applied` 兜底。跨实例同目标仍是「最后写入生效」，与设计一致（同目标只应有一个控制器）。
+
+### 33.7 `_revisionSeq` 审查
+
+- 全局单调序列（`controller.dart:219`）覆盖所有路径：`addSource`（含恢复、手动、重试）都取 `++_revisionSeq`；`clearSources`/`removeSource`/`switchTarget` 会 `_revisions.remove/clear`，此时 `(_revisions[id] ?? 0) == revision` 必然为假（revision ≥ 1），旧任务一律判为过期 —— 不会再出现 §32.4-3 描述的撞号。
+- `_revisionSeq` 不随目标重置，因此不存在跨目标同号；e1/e2 实测无串号提交。
+- `revisionOf()` 语义变化：由「按来源自增」变为「全局序列的当前值」。`merge_controller_test:208` 断言 `revisionOf('BV1source:200') == 2` 仍成立（该用例只加了两次同一来源，取到 1、2）。副作用：同一控制器里若先加 300 再加 200，`revisionOf(200)` 会是 2 而非 1；`switchTarget` 后返回 0。生产代码无消费者（仅测试使用），**不构成缺陷**，但已不再是「每来源修订号」，若后续有人按旧语义使用需注意。
+- `_revisionSeq` 无回收上限，`int` 溢出在可预见使用下不可达。
+
+### 33.8 `_restore` / `_isRestoreCurrent` 检查点审查
+
+| 检查点 | 位置 | 覆盖情况 |
+|---|---|---|
+| `readLatest` await 之后 | `:405` | ✅ 有（切目标/清空发生在等待期间会被拦下） |
+| 每轮 `addSource` 之前 | `:415`（while 顶部） | ✅ 有 |
+| `addSource` 返回后、启动下一条前 | 同 `:415`（下一轮顶部） | ✅ 有（`clearSources` 后不再请求下一条，R2 实测） |
+| `sourceById` 命中 `continue` | `:418` | ✅ 安全：`continue` 回到 `while` 顶部即过检查；且被跳过的 saved 项仍在 `sources` 中，落盘不丢 |
+| `finally` 的 `identical` | `:421-424` | ✅ 逻辑正确，但**无回归测试**（变异 4 存活，见 P3） |
+| 恢复失败/取消是否继续下一条 | `:414-419` | 失败（network/解析）按设计继续下一条（失败隔离）；取消类结果必然伴随 generation/epoch 变化 → `_isRestoreCurrent` 为假 → 立即 return。唯一「取消但仍继续」的情形是同一 CID 被手动刷新（epoch 未变），此时继续是正确的 |
+| `_restoreFuture` 未捕获异常 | `:396`、`:419` | ⚠️ `_restore` 只有 `try/finally` 没有 `catch`。R5 实测：宿主 `attachExternalSource` 抛错时 `restoreFuture` 以 `StateError` 结束、**剩余来源不再恢复**（`calls=[200]`，300 未恢复）。生产侧 `_scheduleRestore` 只赋值不 await，按 Dart 语义该错误会成为未捕获异步错误（**该上报行为未单独实测**）。真实宿主 `attachExternalSource` 只 `return false` 不抛错，故判为低风险（P4） |
+
+### 33.9 回归核对（6.x 直接相关）
+
+| 项 | 结论 | 依据 |
+|---|---|---|
+| 原生弹幕加载不被恢复阻塞 | 通过 | `session_restore_test: native danmaku loading is not blocked by the restore` 通过；构造函数 `_scheduleRestore()` 不 await（`:52-53`） |
+| 每个 generation 只恢复一轮 | 通过 | `_restoredGenerations` 集合（`:75/391-397`）；`switchTarget/dispose` 各自 `_generation++`；`cid` 赋值点仅在切 P/切集（`ugc/controller.dart:561`、`pgc/controller.dart:303`），GetX `RxInt` 同值不发射，不会产生重复 generation |
+| 无定时重试 | 通过 | 全文件无 `Timer`/`Future.delayed` 循环；`a failed restore never retries on a timer`（300ms 零新请求）通过 |
+| 失败隔离 | 通过 | `a partially failed restore isolates the failing source`、R3g 均通过 |
+| 恢复顺序执行（已知偏差） | 记录，不作为缺陷 | `_restore` 逐条 `await addSource`，与 §30.9/§32.8-3 一致，性能观测留给 7.3 |
+| PiP/视图重建不重复下载（代码层） | 通过（代码层） | `attachPlayback`（`:128-140`）只重放已就绪快照，不调用 `_scheduleRestore`；`detachPlayback` 只清 `_host`；`pages/danmaku/view.dart:71/90-95/201` 只在挂载/换控制器/卸载时 attach/detach。**真机 PiP 未验证** |
+| 无跨视频弹幕 | 通过（自动化） | e1/R3e：旧目标不写入新目标；R1：重进只恢复自身会话 |
+
+### 33.10 §31.5 遗留处理
+
+1. **第 3 条「读取不裁剪 LRU」——「只约束写入」可接受**。规格原文是「按 `updatedAt` 最多保留最近 20 个目标」，`trim()` 在**每一次写入**都执行（`session_store.dart:129`），因此稳态一定 ≤20；`read()` 返回超量只可能来自手工写入/旧版本数据，影响是内存与下拉列表长度，不涉及正确性。**判定：接受为低风险，不阻塞 6.1**。建议 7.4 记录一条「外部写入不裁剪」的限制说明即可。
+2. **第 4 条（`sourceCid` 为空回退 `targetCid`）——最小复现已完成**：
+
+```text
+# 构造 sourceId 非空、sourceCid 为空的 VideoDanmaku，targetCid = 100
+R6 cid=100 isExternal=true canRecall=false
+# 期望 200（来源 CID），实际 100（目标 CID）→ 违反 spec「不使用当前目标 CID 代替」
+```
+
+   但生产路径**不可达**：`DanmakuSourceRef.cid` 是 `required int`（`model.dart:52-60`），`pages/danmaku/view.dart:160-162/184-186` 的 `sourceId` 与 `sourceCid` 同源于同一个 `sourceRef`，`sourceId != null` 必然意味着 `sourceCid != null`。**结论：不阻塞 6.4 勾选，也不必须在 7.4 前修复**；建议作为硬化项（构造处断言 or 外部条目缺 `sourceCid` 时拒绝写请求）随 7.x 一并处理，或在 7.4 明确「以 `DanmakuSourceRef` 不变式为前提」。
+3. **6.3「副标题只有代码证据」缺口——可接受**。副标题是纯展示（`来源：<title|cid>`，`header_control.dart:1569-1579`），不参与过滤/CID 选择；构造它需要 `PlPlayerController`（Pref/Hive），与 §30.9 记录一致。风险仅是文案/布局，7.2 真机可目视覆盖。
+4. **6.3/6.4「`reportDanmaku` 只有代码证据」——比 §31 描述更严重，见 P2**：`onReport` 回调**丢弃了已解析的 `target`**，`reportDanmaku` 内部用 `extra.sourceCid ?? ctr.cid!` 重算（`header_control.dart:269`、`:1597-1601`；`pl_player/view/view.dart:2302-2306`）。因此「外部举报传 cid=200」那几条断言只验证了被丢弃的值，**不能拦住 `reportDanmaku` 的 CID 回归**。判定：不阻塞 6.4（当前两处表达式一致、R6 已固定解析器语义），但属于「测试提供了虚假保证」，建议 7.4 前把 `reportDanmaku` 改为接收 `DanmakuInteractionTarget`（或 `cid` 与 `id` 参数），一处改动即让既有 mock 断言真正生效。
+
+### 33.11 B. 问题清单
+
+| 级别 | 位置 | 复现步骤 | 期望 / 实际 | 违反条款 |
+|---|---|---|---|---|
+| 中 | `lib/pages/video/widgets/header_control.dart:1597-1601`、`lib/plugin/pl_player/view/view.dart:2302-2306`、`:245-274` | 看 `onReport` 回调：参数 `target` 未被使用，`reportDanmaku` 内部重算 cid；`video_danmaku_actions_test` / `danmaku_interaction_test` 断言的是这个被丢弃的 `target.cid` | 期望测试能约束真实请求 CID；实际请求 CID 由另一处表达式决定，测试覆盖不到 | spec「外部弹幕操作使用来源身份」的**验证充分性**（功能行为本身正确） |
+| 低 | `lib/pages/video/danmaku_merge/controller.dart:421-424` | 变异：`finally` 去掉 `identical` → 仓库 170 例全绿；临时用例在「切目标后新一轮 400 就绪、500 未开始」时读到 `[400]`（期望 `[400,500]`） | 期望该保护有回归测试；实际无 | §32.3 自称的「避免旧轮清掉新一轮 `_restorePending`」缺测试保护 |
+| 低 | `lib/pages/video/danmaku_merge/controller.dart:399-425`、`:396` | 让宿主 `attachExternalSource` 抛错（R5）：`restoreFuture` 以 `StateError` 结束，`calls=[200]`，300 不再恢复 | 期望单来源异常被隔离、继续下一条；实际中断整轮 + 未捕获异步错误（生产宿主不抛错，故低） | spec「失败隔离」「恢复 SHALL 分段推进并允许取消」的健壮性 |
+| 低 | `lib/pages/video/danmaku_merge/session_store.dart:102-107` | 让 `_sink.write` 永不完成（R7 第二例）：`readLatest` 500ms 超时 | 期望有兜底或超时；实际所有实例的恢复永久等待 | 设计 §14「写入不得互相覆盖」的可用性边界 |
+| 低 | `lib/pages/video/danmaku_merge/session_store.dart:86-92` | 手工构造 >20 个目标的存储后 `read()` | 期望 ≤20（若把 LRU 视为读约束）；实际可能 >20（写入时必裁剪） | spec「最近 20 个目标」措辞，判定可接受（33.10-1） |
+| 低 | `lib/pages/video/widgets/danmaku_interaction.dart:36`、`header_control.dart:269` | R6：`sourceId` 非空、`sourceCid` 为空 → cid 回退 100 | 期望 200；实际 100（生产不可达） | spec「不使用当前目标 CID 代替」（33.10-2） |
+| 低 | `lib/pages/video/danmaku_merge/controller.dart:123`、`:219` | 先加 300 再加 200 → `revisionOf('BV1source:200') == 2` | 语义由「每来源」变为「全局序列」，仅测试使用 | 无（§32.4-3 的有意变更，记录即可） |
+
+阻塞级、高优先级：**0 项**。§31.3、§31.4 的两个阻塞确认已修复。
+
+### 33.12 C. 门禁表（本轮实跑）
+
+| 命令 | 实际输出摘要 | 与基线差异 |
+|---|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge test/plugin/pl_player -r compact` | `00:13 +173: All tests passed!` | 与 §32.7 的 +173 一致，无新增失败 |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | `00:14 +218 -2: Some tests failed.` | 与 §32.7 一致；`-2` 经单独复跑确认为 `deleted_account_test.dart` 的 `late account changes cannot recreate a deleted account`、`delete tombstone is active before asynchronous deletion completes`（该文件仅此 2 例，均失败）→ **既有失败，无新增** |
+| `flutter analyze --no-pub` | `38 issues found. (ran in 21.8s)`；`grep -c '^ *error'` = 0、`warning -` = 0；`grep -E 'danmaku_merge|session_store'` **无输出** | 与基线 38 / 0 error 一致，改动文件 0 告警 |
+| `dart format --output=none --set-exit-if-changed`（controller.dart / session_store.dart / session_restore_test.dart / session_store_test.dart） | `Formatted 4 files (0 changed)`，exit 0 | 与 §32.7 一致 |
+| `openspec validate add-multi-source-danmaku --type change --strict --no-interactive` | `Change 'add-multi-source-danmaku' is valid` | 一致 |
+
+环境：Flutter 3.47.9 / Dart 3.13.7（`D:\dev\flutter\bin`，不在 PATH），全部 `--no-pub`。无 native assets / `reg.exe` / 设备阻塞。
+
+### 33.13 D. 对 §32 五条新用例的逐条评价
+
+| 用例 | 是否真拦住回退 | 是否依赖时序 | 断言是否只看 UI |
+|---|---|---|---|
+| `a half-finished restore never truncates the stored session` | **是**（变异 1 精确失败 `[200,300,400]` vs `[200]`；我的独立 R1 同样失败） | **轻度依赖**：断言前用 `Future.delayed(20ms)` 等落盘；若队列更慢，截断写可能尚未落盘，变异会**侥幸通过**（假阴性方向）。另外后半段断言精确请求序列 `[200,300,200]`，对实现顺序较敏感 | 否，断言底层 sink |
+| `clearing sources stops the rest of the restore` | **是**（变异 2 失败） | **依赖超时**：失败表现为 `await restoreFuture` 30s 超时，而不是断言失败。若将来出现「仍会请求 300 但最终能收敛」的较隐蔽回退，该用例可能只是变慢而不报错；诊断信息也弱 | 否，断言 `server.cids`、`sources`、存储 |
+| `a manual re-add after clear is not clobbered by the stale restore` | **是**（变异 2、3 均精确失败） | 中等：依赖 `pumpEventQueue` 的微任务顺序，但两处关键断言是状态值（`loading` vs `cancelled`），确定性好 | 否 |
+| `a reopen right after an unfinished save reads the latest config` | **是**（变异 5 精确失败 `[200]` vs `[200,200]`） | **依赖时序**：用 `sink.beforeWrite` gate 构造在途写，并以「`server.cids == [200]`（恢复尚未发请求）」作为「正在等队列」的间接证据；若某次队列为空，该断言会误报失败。开头另有 20ms `_settleWrites` | 否 |
+| `readLatest waits for an unfinished save`（store 层） | **是**（变异 5 失败 `Expected: not null`） | 低：完全由 gate 控制，最干净的一例 | 否 |
+
+总体：5 例都真正断言了存储/请求/状态，没有「只看 UI」；其中 2 例（第 1、4 条）有 20ms 墙钟窗口，第 2 条只有超时信号。建议（不阻塞）把 `_settleWrites` 换成「显式等待写入队列/`readLatest` 完成」，并把「清空终止恢复」改为先断言 `server.cids` 再 `await restoreFuture`，以免失败只剩超时。
+
+### 33.14 E. 明确回答
+
+- **6.2 能否勾选：能**。§31.3（恢复逐条落盘截断）与 §31.4（清空不终止恢复）均已修复，并用**独立夹具**复现为通过；`_sessionSources` 的 7 组组合攻击、变异的 3 组主项均通过；4 项残留（P2～P5）均为低/中级且不影响规格行为，其中「`identical` 无测试保护」建议在 7.4 前补一条用例。
+- **6.1 能否勾选：能**（§31 建议通过，本轮复核同意；`readLatest` 修好 §31.5-1，`_enqueue` 兜底修好 §31.5-2；§31.5-3 判定可接受）。
+- **6.3 能否勾选：能**（自动化范围；副标题代码证据可接受，7.2 目视补充）。
+- **6.4 能否勾选：能**（行为正确、mock 断言齐备）；但必须同时记录 P2「举报路径断言未约束真实请求」，并在 7.4 前把小改做完，否则「6.4 已通过」的说法对举报项偏乐观。
+- **§31.5 第 4 条是否阻塞 6.4 / 最终验收：不阻塞**。生产路径因 `DanmakuSourceRef.cid` 为 `required int` 而不可达；R6 已把「回退行为」固化为已知风险，7.4 需明确「以该不变式为前提」或做硬化。
+
+### 33.15 F. 最终结论
+
+**结论：可完成（6.x 可勾选）**，不退回设计、不需再为 6.2 单独复审。理由：两个阻塞级缺陷在独立夹具下确认修复，且不是靠放宽断言通过；6.x 范围内无阻塞级/高优先级问题。
+
+进入 7.x 前必须完成（按优先级）：
+
+1. **（中，必做）** 让 `reportDanmaku` 使用已解析的 `DanmakuInteractionTarget`（或显式传 `cid`/`id`），消除 `header_control.dart:269` 与 `danmaku_interaction.dart:36` 的重复表达式；改完既有 9+5 例 mock 断言才对举报项真正生效。
+2. **（低，必做）** 为 `_restore` 的 `finally identical` 补一条回归用例（切目标时旧轮不得清掉新一轮 `_restorePending`），断言语义参见本轮 R3e（400 就绪、500 未开始时存储应为 `[400,500]`）。
+3. **（低，建议）** `_restore` 内对 `addSource` 加 `try/catch`（单来源异常按失败隔离处理，并保证 `restoreFuture` 不携带未捕获异常）；`readLatest` 增加兜底超时或在写链挂死时降级为 `read()`。
+4. **（低，建议）** 把「清空终止恢复」「未完成保存后立即重进」两例的失败信号从超时/20ms 窗口改为显式队列同步，降低假阴性。
+
+7.2/7.3 仍需覆盖（本节**未验证**，不得当通过）：真实 `localCache` 读写与 LRU 淘汰、真机「退出→重进」恢复、PiP 卸载重附着不重复下载、真实 `reportDanmaku` 请求参数、多个大来源顺序恢复的时长、跨视频无弹幕。
+
+### 33.16 声明
+
+- 本节只追加，未删除或改写 §31、§32 的任何失败记录、偏差与未验证项。
+- 未修改 `tasks.md` 复选框（6.1～6.4 仍为 `[ ]`），未修改生产代码与既有测试（变异均为临时且已按 sha256 还原）。
+- 临时用例 `zz_review_tmp_test.dart` 已删除；最终 `git status` 与 §32 起点一致：`controller.dart`、`session_store.dart`、`session_restore_test.dart`、`session_store_test.dart`、`verification.md`（含本节）。
+- 未格式化未改动文件（含 `lib/pages/video/introduction/pgc/controller.dart` 的既存漂移）。
+
+---
+
+## §34 补充独立复核：6.2 修复放行与一个管理边界（2026-12-02）
+
+> 本节只追加，不修改 §33 的结论；复核生产代码与既有测试，临时用例运行后已删除。
+
+### 34.1 结论
+
+§31.3 / §31.4 的两个阻塞已确认修复，**6.2 可通过独立复核**；6.1/6.3/6.4 维持 §33 的自动化范围结论。6.x 可以放行，但 §33 的 P2（`reportDanmaku` 测试未约束真实 CID）仍应在 7.x 前处理。
+
+### 34.2 实跑结果
+
+| 命令 | 结果 |
+|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge test/plugin/pl_player -r compact` | **+173 全过** |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | **+218 -2**，仍为既有 `deleted_account_test.dart` 两例 |
+| `flutter analyze --no-pub` | **38 issues / 0 error** |
+| `dart format --output=none --set-exit-if-changed`（本轮 4 文件） | **0 changed** |
+| `openspec validate add-multi-source-danmaku --type change --strict --no-interactive` | **valid** |
+
+独立攻击矩阵（R1～R5）全部通过：恢复一半不截断、清空终止恢复、切目标不串、dispose 不写回、失败保留可重进；§33 的 R6（外部 `sourceId` 非空但 `sourceCid` 为空）仍返回目标 CID 100 而非 200，因生产 `DanmakuSourceRef.cid` 必填而不可达，维持低风险。
+
+### 34.3 新增边界：恢复 pending 中来源被手动加后移除会复活
+
+这是 §33 R3a（移除已就绪来源）和 R3c1（手动加同一 CID）没有覆盖的组合：
+
+1. 保存会话有 200/300，恢复 200 仍在加载；
+2. 用户手动添加 300，随后移除 300；
+3. 200 完成后，`_restorePending` 仍保留 300，恢复循环再次请求并重新加入它。
+
+实测：
+
+```text
+calls=[200, 300, 300] sources=[200, 300]
+Expected: calls [200, 300], sources []（或至少 300 不再回来）
+```
+
+根因：`removeSource()` 只清理 `sources`/`_revisions`/`_store`，没有从 `_restorePending` 中删掉同 CID 的待恢复项。建议在 `removeSource()` 同步移除 pending 中对应 CID（并补一条上述组合的回归），或让 `_restore` 记录“本次恢复被显式移除的 CID”并跳过。该边界需要用户先手动添加同一 pending 来源再移除，属于较低概率组合；本轮**不把它单独升级为阻塞 6.2**，但应在 7.4 前处理或明确接受。
+
+### 34.4 最终建议
+
+- 6.1、6.2、6.3、6.4：**可勾选**；6.2 的两个原始阻塞有独立复现和回归。
+- 7.x 前：修 §33 P2（让 `reportDanmaku` 使用已解析 target）、补 `finally identical` 回归、处理或记录 34.3 的 pending 移除边界；`LocalCache`/PiP/真机仍按 7.2/7.3 验证。
+
+---
+
+## §35 6.x 收尾：举报参数、恢复时序与健壮性（2026-12-02）
+
+> 本节只追加，不改动 §31～§34 的任何失败记录、偏差与未验证项。范围严格限定在 §33.15 的“进入 7.x 前必须完成 1～3”与 §34.3 的 pending 移除边界，**未进入 7.x**，未改 `tasks.md` 复选框，未新增依赖，未改 protobuf，未做无关重构。
+
+### 35.1 范围与改动文件
+
+| 文件 | 类型 | 内容 |
+|---|---|---|
+| `lib/pages/video/widgets/header_control.dart` | 改 | `reportDanmaku` 改为接收 `DanmakuInteractionTarget`；新增 `DanmakuReportSender` 端口、`_defaultDanmakuReportSender`（默认 `DanmakuHttp.danmakuReport`）与 `submitDanmakuReport`；删除举报路径上的 `extra.sourceCid ?? ctr.cid!` 重复表达式；屏幕弹幕列表 `onReport` 传入已解析 `target` |
+| `lib/plugin/pl_player/view/view.dart` | 改（1 行） | 点击菜单 `onReport` 传入已解析 `target` |
+| `lib/pages/video/danmaku_merge/controller.dart` | 改 | `removeSource` 同步清理 `_restorePending` 同 CID 项；`_restore` 单条 `addSource` 包 `try/catch`，异常经 `_markRestoreFailed` 隔离为单来源失败 |
+| `lib/pages/video/danmaku_merge/session_store.dart` | 改 | `_enqueue` 的 `_sink.write` 加 `writeTimeout`（2s）硬上限，超时计入 `writeTimeouts` 并按失败处理，避免一次挂死的写永久占住应用级写链 |
+| `test/plugin/pl_player/danmaku_report_test.dart` | 新增 | 2 例：外部条目实际请求参数 `cid=200/dmid=7`；原生条目 `cid=100/dmid=8` |
+| `test/pages/video/danmaku_merge/session_restore_test.dart` | 改 | +3 例（旧轮 finally 不清新轮 pending / 移除 pending 来源不复活 / 宿主抛错只失败自己）；新增 `storedCids()` 辅助与 `_ThrowingHost` |
+| `test/pages/video/danmaku_merge/session_store_timeout_test.dart` | 新增 | 1 例：写链挂死时队列不永久停摆 |
+
+未改动：`model.dart`、`repository.dart`、`view.dart`、`pages/danmaku/**`、`panel_harness.dart`、`pubspec.*`、protobuf、第 7 章文件；`tasks.md` 复选框未动。
+
+### 35.2 A1 举报请求改用已解析 target（§33 P2，中，必做）
+
+**问题**：`reportDanmaku` 内部用 `extra.sourceCid ?? ctr.cid!` 重算 CID，两处 `onReport` 拿到的 `target` 被丢弃，因此 §30/§32 的“外部举报用 cid=200”断言只验证了被丢弃的值，拦不住真实请求回归。
+
+**修复**：
+
+- `reportDanmaku(context, {required String mid, required DanmakuInteractionTarget target, required ctr})`（§35.11 收口后的签名），`target`/`mid` 为必填，且**不再接收 `VideoDanmaku`**，作用域内没有 `sourceCid` 可供重算。
+- 举报请求只经 `submitDanmakuReport(target: target, reason:, content:)` → `danmakuReportSender(cid: target.cid, dmid: target.id, ...)`；CID/ID 只在这一处取值。
+- 原生条目的回退仍由 `DanmakuInteractionTarget.of`（`extra.sourceCid ?? targetCid`）完成，举报路径不再保留第二份回退表达式。
+- `danmakuReportSender` 是可注入端口，默认实现调用 `DanmakuHttp.danmakuReport(cid:, id: dmid, ...)`；测试注入记录器后**不发任何网络请求**。
+
+**覆盖边界（§35.11 修正后口径）**：上述两个用例只执行 `submitDanmakuReport` 端口，**不执行 `reportDanmaku` 的登录判断与举报弹窗流程**；`reportDanmaku` 的正确性由签名保证（体内不存在 `extra`，引用即编译失败，见 §35.11 M7），不是由这两个用例覆盖。不得据此宣称“已覆盖真实请求路径”。
+
+**用例与结果**（`test/plugin/pl_player/danmaku_report_test.dart`）：
+
+| 用例 | 断言 | 结果 |
+|---|---|---|
+| `an external item reports on the source cid and the original id` | 外部条目（`sourceCid=200`、`targetCid=100`、`id=7`）→ 真实请求参数 `cid=200`、`dmid=7`、`reason=3`、`content='垃圾广告'` | 通过 |
+| `a native item still falls back to the target cid` | 原生条目（`id=8`）→ `cid=100`、`dmid=8`、`content=null` | 通过 |
+
+### 35.3 A2 `_restore` 的 `finally identical` 确定性回归（§33.4 变异 4 / §33.15 第 2 条，低，必做）
+
+**场景**：旧一轮恢复挂在 `addSource(200)` 上，此时 `switchTarget` 启动新一轮（session 含 400/500）；旧轮 `finally` 不得清掉新一轮的 `_restorePending`。
+
+**确定性设计**（不用 20ms 墙钟）：
+
+- 时序全部由 `_SegmentServer` 的 Completer 控制：旧轮 200 挂起 → `switchTarget(101)` → 新一轮发出 400 请求 → 再 `complete(0)` 让旧轮收尾 → `complete(1)` 让 400 就绪。
+- 存储断言走新增的 `storedCids()`：内部 `await store.readLatest(target)`，即“先排空应用级写入队列再读快照”，替代 §33.13 批评的 `Future.delayed(20ms)` 窗口。
+
+**用例**：`an old restore round never clears the new round pending list`
+断言：400 就绪那一刻存储为 `[400, 500]`（不是 `[400]`）；最终 `sources == [400,500]`、存储同样为 `[400,500]`。**通过**。
+
+### 35.4 A3 `removeSource` 同步清理恢复 pending（§34.3，低，必做）
+
+**修复**：`removeSource` 在清理 `sources/_revisions/_store` 前执行 `_restorePending?.removeWhere((saved) => saved.cid == source.cid)`；`clearSources()` 仍走 `_restoreEpoch++` + 整表丢弃，未把“移除一个来源”扩大成“取消全部恢复”。
+
+**用例**：`removing a pending source keeps it out of the rest of the restore`
+场景：会话 200/300；200 仍在加载时手动 `addSource(300)`、随后 `removeSource`。断言：请求序列恰为 `[200, 300]`（不再出现第二次 300）、`sources == [200]`、存储 `== [200]`。**通过**，且失败信号是断言（`Expected: [200, 300] / Actual: [200, 300, 300]`）而不是 30s 超时（§33.13 建议 4）。
+
+### 35.5 A4 健壮性（建议项，已实现）
+
+**A4-a 单来源异常隔离**（§33.8 / §33.11 低）：`_restore` 的每条 `await addSource(...)` 包 `try/catch`，异常交给新增 `_markRestoreFailed(sourceId, error)`：把该来源进度置为 `failed`（`error: '来源恢复异常：…'`）并落盘，然后**继续下一条**；`restoreFuture` 不再携带未捕获异步错误。
+
+用例：`a throwing host only fails its own source`（`_ThrowingHost` 只对 `BV1source:200` 抛 `StateError`）。断言：`cids == [200,300]`（300 仍被请求并按就绪提交）、`host.attached == ['BV1source:200','BV1other:300']`、300 `isReady`、200 `isFailed`、存储两条配置均保留。**通过**。
+
+**A4-b 写链兜底**：实现位置与 §33.6 的建议不同——**不做 `readLatest` 超时**，而是在写入侧加硬上限：`_enqueue` 内 `await _sink.write(book).timeout(writeTimeout)`（2s），`on TimeoutException` 计入 `writeTimeouts` 并按“本次落盘失败”继续，`finally` 照常 `_inFlight--`。这样写链不会因一次挂死的 `write` 永久占住，`readLatest` 的正常语义（有在途写就排队等）保持不变。
+
+用例：`a stalled write never blocks the queue forever`（`_HangingSink.write` 永不完成，独立文件独立 isolate，避免污染同链用例）。断言：`save` 与随后的 `readLatest` 都在 10s 内返回、耗时 ≥ `writeTimeout`、`writeTimeouts` +1、读到空会话（写入从未落盘）。**通过**。
+
+**为什么不按 §33.6 的建议给 `readLatest` 加超时（重要偏差记录）**：先按建议实现过“`readLatest` 用 `Future.timeout` 等待写链”，结果 `panel_test` 的 3 个用例（`switching the target mid batch…`、`a batch started on a stale panel does not fire at all`、`retry after a target switch requests nothing`）全部以 `A Timer is still pending even after the widget tree was disposed` 失败。原因经实测确认：`DanmakuSessionStore._tail` 是**静态跨 zone** 的链，widget 用例在 `setUp` 里构造控制器，链头 `Future<void>.value()` 属于 fake async 之外的 zone，其续体在 fake async 内永远不会被调度，于是“等待 + 2s 定时器”变成必然的 pending timer（这正是 §32.8-2 记录过的事实约束的延伸）。该实现已撤回并改为写侧兜底；撤回期间试过的“harness 注入内存 sink / 重置静态写链”同样不能消除 pending timer（跨 zone 链头依旧），故一并撤回，`panel_harness.dart` 保持逐字节不变。
+
+### 35.6 变异验证（证明新用例有牙）
+
+每次变异前 `cp` 备份、变异后按备份还原并比对 sha256；两次记录均为还原后校验和完全一致。命令为对应单文件 `flutter test --no-pub <file> -r compact`。
+
+| # | 变异（行） | 期望失败用例 | 实测失败信号 | 还原后 sha256 |
+|---|---|---|---|---|
+| M1 | `header_control.dart:284` `cid: target.cid` → `cid: 100`（即旧 `ctr.cid!` 在 targetCid=100 下的实际取值） | `an external item reports on the source cid and the original id` | `Expected: <200> / Actual: <100>`，原生用例仍通过 | `716450eedbaf…` |
+| M2 | `controller.dart:432` `if (identical(_restorePending, pending)) _restorePending = null;` → 无条件 `_restorePending = null;` | `an old restore round never clears the new round pending list` | `Expected: [400, 500] / Actual: [400]`（精确命中 §33 R3e 临界点） | `f7ba92e174dc…` |
+| M3 | `controller.dart:340` 删除 `_restorePending?.removeWhere(...)` | `removing a pending source keeps it out of the rest of the restore` | `Expected: [200, 300] / Actual: [200, 300, 300]` | `f7ba92e174dc…` |
+| M4 | `controller.dart:423` 去掉 `try/catch`，直接 `await addSource(...)` | `a throwing host only fails its own source` | `Expected: [200, 300] / Actual: [200]`（300 不再恢复，同 §33.8 R5） | `f7ba92e174dc…` |
+| M5 | `session_store.dart:143` `await _sink.write(book).timeout(writeTimeout);` → `await _sink.write(book);` | `a stalled write never blocks the queue forever` | `TimeoutException after 0:00:10: Future not completed` | `b821ec13308802b95cfefeaedd12ecb758bd7d5b864e5803b20e115e5b8f26f5` |
+
+还原后 `grep -rn "MUTATION" lib test` 无输出；工作区仅剩 35.1 列出的改动。
+
+### 35.7 命令与真实结果
+
+| 命令 | 结果 | 与基线比较 |
+|---|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge test/plugin/pl_player -r compact` | `00:14 +179: All tests passed!` | 基线 +173 → **+179（+6）**，无新增失败 |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | `+224 -2: Some tests failed.` | 基线 +218 -2 → **+224 -2**；`-2` 仍是既有 `deleted_account_test.dart`（`late account changes cannot recreate a deleted account`、`delete tombstone is active before asynchronous deletion completes`），无新增失败 |
+| `flutter analyze --no-pub` | `38 issues found.`，`error`/`warning` 计数均为 0 | 与基线 38 / 0 error 一致；本轮新增的 `unused_element_parameter`（warning）与 `annotate_overrides`（info）已修掉后才达标 |
+| `dart format --output=none --set-exit-if-changed`（7 个实际改动文件） | `Formatted 7 files (0 changed)`，exit 0 | 0 changed |
+| `openspec validate add-multi-source-danmaku --type change --strict --no-interactive` | `Change 'add-multi-source-danmaku' is valid` | valid |
+
+环境：Flutter 3.47.9 / Dart 3.13.7（`D:/dev/flutter/bin`），全部 `--no-pub`；未执行任何 pub 子命令（沿用 §30.8-6 的约束）。
+
+### 35.8 本轮失败与修正（保留）
+
+1. **测试引用了错误的类**：`danmakuReportSender`/`submitDanmakuReport` 定义在 `HeaderControl`（`StatefulWidget` 类，静态成员与既有 `reportDanmaku` 同处），首版测试写成 `HeaderControlState.` 导致 4 个编译错误；改为 `HeaderControl.` 后通过。
+2. **`_ThrowingHost` 首版对所有来源抛错**：导致 300 也被标记失败，`a throwing host only fails its own source` 在 `300 isReady` 断言处失败（`Expected: true / Actual: false`）。改为只对 `BV1source:200` 抛错，才真正证明“失败隔离”而非“全部失败”。
+3. **A3 用例首版等 `restoreFuture`**：变异 M3 下表现为 38s 后超时失败，而不是断言失败。改为 `complete(0)` 后直接断言请求序列（§33.13 建议 4），变异变成精确断言失败。
+4. **A4-b 首版按建议给 `readLatest` 加 `Future.timeout`**：`panel_test` 3 例 `A Timer is still pending…` 失败；定位为静态写链跨 fake-async zone 的既有约束（详见 35.5 末段）。撤回该实现，改为写侧兜底，`panel_harness.dart` 逐字节还原。
+5. **格式化把 4 个文件重排**：`dart format` 对 `header_control.dart`、`session_restore_test.dart`、`danmaku_report_test.dart`、`session_store_timeout_test.dart` 有字形级改动；`git diff --stat` 复核后 `header_control.dart` 仅 55 行（全部属于本轮新增代码）。
+
+### 35.9 偏差与限制
+
+| 项 | 说明 |
+|---|---|
+| A1 的“真实请求”验证边界 | 断言的是 `DanmakuHttp.danmakuReport` 的入参（`cid`/`dmid`），而非 Dio 发出的 HTTP 报文；后者仍属 7.2 真机项。`reportDanmaku` 的登录与举报弹窗交互（`autoWrapReportDialog`）未做 widget 测试，本轮只保证“弹窗确认后走 `submitDanmakuReport`”是唯一路径。 |
+| 变异 M1 的字面形式 | 实现中该处已无 `ctr`（正是要消除的重复表达式），故变异写成把 `target.cid` 换成字面量 `100`——即旧 `ctr.cid!` 在本用例（targetCid=100）下的实际取值，语义等价。 |
+| A4-b 的超时是写侧而非读侧 | 与 §33.6 建议不同（35.5 说明）。副作用：若某次 `_sink.write` 超过 2s 才真正落盘，该次落盘可能“迟到生效”，理论上可覆盖一次更新的写入；正常 Hive `put` 远快于 2s，且超时有计数与日志，7.3 需观察真实 `localCache` 是否出现 `writeTimeouts` 增长。 |
+| `writeTimeouts`/`_inFlight` 为静态 | 与既有 `_tail/_issued/_applied` 同源，进程内累计、不随页面销毁清零；仅用于诊断。 |
+| `_markRestoreFailed` 的语义 | 宿主装配失败时来源数据已提交但桶未建成，因此把状态降为 `failed`（配置保留、可手动重试），不谎报 `ready`；`_store` 中的快照不回收。 |
+| 恢复仍是顺序执行 | 与 §30.9/§32.8-3 一致，多来源恢复时长留给 7.3 观测。 |
+| 未验证（延续 §31～§34） | 真实 `LocalCacheDanmakuSessionSink` 读写与 LRU 淘汰、真机“退出→重进”、PiP 卸载重附着、真实举报请求参数、多个大来源顺序恢复时长、跨视频无弹幕（7.2/7.3）；`sourceCid` 缺失回退目标 CID 的硬化（§33.10-2）与“读取不裁剪 LRU”（§33.10-1）仍按 §33.15 的口径留到 7.4 记录或硬化。 |
+| **§35.11 修正（覆盖上两行口径）** | 上两行中“A4-b 的超时是写侧而非读侧”**已被推翻**：`writeTimeout` 会真实造成“旧覆盖新”，本轮已整体回退为严格 FIFO（见 §35.11）；“A1 的‘真实请求’验证边界”改为：测试只覆盖 `submitDanmakuReport` 端口，`reportDanmaku` 的 CID 来源由签名消除重算可能（§35.11 A′2），不宣称覆盖真实请求路径。 |
+
+### 35.10 勾选建议（不改 `tasks.md`）
+
+| 任务 | 建议 | 本轮新增证据 |
+|---|---|---|
+| 6.1 会话存储 | **建议勾选** | 存储实现未变，仅加写侧超时兜底 + 1 例（`a stalled write never blocks the queue forever`）；§33/§34 已给“可勾选” |
+| 6.2 自动恢复 | **建议勾选** | §31.3/§31.4 修复已有独立复核（§33/§34）；本轮补 `identical` 回归（M2）、`removeSource` 清理 pending（§34.3，M3）、单来源异常隔离（M4），三项变异全部被抓 |
+| 6.3 来源字段消费 | **建议勾选** | 本轮未改；延续 §33/§34 的“自动化范围通过”，副标题仍只有代码证据（7.2 目视） |
+| 6.4 来源 CID 交互 | **建议勾选（本轮补齐 √）** | §33 P2 已修：举报路径只经 `submitDanmakuReport(target)`，2 例直接断言 `cid/dmid`（M1 可捕获回退）；点赞/撤回仍由 §30 的 9+5 例覆盖 |
+
+**门禁结论**：`test/pages/video/danmaku_merge` + `test/plugin/pl_player` 全绿（+179）、全量仅基线 2 例既有失败（+224 -2）、`analyze` 38 / 0 error / 0 warning、格式 0 changed、OpenSpec valid。6.x 收尾要求（§33.15 第 1～3 条、§34.3）已全部落地并有回归与变异证据；**6.x 可以放行进入 7.x**，真机、真实缓存与压力项仍按 7.2/7.3 保留未验证。
+
+> **§35.11 修正**：上表 6.1 的“写侧超时兜底”与 6.4 的“2 例直接断言 cid/dmid”两处口径已被 §35.11 收紧——超时已整体回退（会造成旧覆盖新），6.4 的覆盖改为“端口断言 + 签名消除重算”。勾选建议本身不变。
+
+### 35.11 复核修正：回退 `writeTimeout` 与 `reportDanmaku` 签名收口（2026-12-02）
+
+> 独立复核推翻了 §35 的两处：A4-b 的写侧超时会真实造成“旧覆盖新”；A1 的测试只覆盖端口、`reportDanmaku` 体内仍可复活重算。本轮只做 A′1、A′2 与记录，未进入 7.x，未改 `tasks.md` 复选框。
+
+#### A′1 回退 `writeTimeout`（中，必须修）
+
+**复核给的可复现路径**（`MemoryDanmakuSessionSink.beforeWrite` 只挡第一次写）：① `save(会话 200)` 被 gate 挂起；② 等 `writeTimeout + 100ms`，A4b 超时放行队列；③ `save(会话 300)` 正常完成，存储为 300；④ 释放 gate，迟到的 200 落盘；⑤ 存储变为 200。
+
+**本轮独立复现**（不依赖复核夹具，另建 `_OneShotGateSink`，写入挂 2.4s）：
+
+```text
+Expected: <300>
+  Actual: <200>          # 迟到的是旧快照，最终存储被旧值覆盖
+```
+
+该行为直接违反 6.1「保存中再改偏移、两个控制器同时写入不得旧覆盖新」，属实缺陷而非理论风险：`_enqueue` 的 `setTimeout` 只是让**队列**继续，底层 `_sink.write` 并未取消。
+
+**回退决定**（不做“超时 + 迟到写完成后重写最新快照”的复杂方案：需要在 sink 层引入版本回写协议，收益低、失败面大）：
+
+- 删除 `writeTimeout`、`writeTimeouts`、`_sink.write(book).timeout(...)`、对应的 `on TimeoutException` 分支与 `debugPrint`，以及 `dart:async` 的 `TimeoutException` 导入；
+- `_enqueue` 恢复严格 FIFO：`await _sink.write(book)` 必须等到底，并在原位加注释说明“加超时会导致旧覆盖新”（指向本节）；
+- `readLatest` 保持“有在途写就等队列”的现状（§32 版本，未回退）；
+- 删除 `test/pages/video/danmaku_merge/session_store_timeout_test.dart`（该用例断言的正是被回退的行为）。
+
+**新增回归（防止超时被重新引入）**：`test/pages/video/danmaku_merge/session_store_test.dart` 增 `application level write queue / a stalled first write never lets an older snapshot win`：首次写入被 gate 挂 2400ms（超过任何合理写超时），随后入队新快照，放行 gate 后断言 `writeCount == 2`、最终存储 CID 为 300。**通过**；重新引入 2s 写超时即失败（M6）。
+
+**已知低风险（本轮不修，按复核要求记录）**：`_sink.write` 若永不完成，静态写链会永久挂住，`readLatest` 等待不返回 → 所有实例的自动恢复停摆（§33.6 R7 已实测）。生产 sink 是 Hive `put`，正常会完成；正确修法是“写链看门狗 + 迟到写版本化回写”，需单独立项评审，不在 6.x 收尾范围。7.3 观察真实 `localCache` 写入耗时。
+
+#### A′2 `reportDanmaku` 结构上无法重算 CID（中，必须修）
+
+**复核指出**：`danmaku_report_test.dart` 只调用 `submitDanmakuReport`，从未执行 `reportDanmaku`；把体内改回 `extra.sourceCid ?? ctr.cid!` 后两例仍全绿，原 P1 的“丢弃 target”可原样复活。
+
+**修复**：
+
+```dart
+static Future<void> reportDanmaku(
+  BuildContext context, {
+  required String mid,                      // 仅用于举报对象 mid 与 UID 过滤
+  required DanmakuInteractionTarget target, // CID / 弹幕 ID 的唯一来源
+  required PlPlayerController ctr,          // 仅用于 filters
+})
+```
+
+- 体内不再出现 `VideoDanmaku`，`extra.mid` 全部替换为 `mid`；CID/ID 只能经 `submitDanmakuReport(target: ...)` 取得。
+- 两处调用点（`header_control.dart` 屏幕弹幕列表、`pl_player/view/view.dart` 点击菜单）改传 `mid: extra.mid`。
+- 因此即使有人想“改回旧表达式”，也必须先改签名把 `extra` 传回来——这是编译期约束，不是断言约束。
+
+**变异验证 M7**：在 `reportDanmaku` 体内插入 `extra.sourceCid == null ? ...` 后 `flutter analyze` 直接报错，证明作用域内无 `extra`：
+
+```text
+error - Undefined name 'extra'. ... lib\pages\video\widgets\header_control.dart:321:22 - undefined_identifier
+```
+
+**未补 `reportDanmaku` widget 测试的理由**：进入该函数先要 `Accounts.main.isLogin`（`Account` 基类 `isLogin` 为 `throw UnimplementedError()`，需构造完整账号并初始化 Hive），随后 `autoWrapReportDialog` 需要 `ReportOptions.danmakuReport` 的真实弹窗与表单交互。补齐这两层 fake 的成本远大于签名带来的确定性收益，因此按复核许可的口径记录为“未覆盖登录/弹窗流程”，不夸大覆盖。
+
+#### §35.11 变异与门禁
+
+| # | 变异 | 期望失败 | 实测 | 还原 sha256 |
+|---|---|---|---|---|
+| M6 | `session_store.dart` `await _sink.write(book);` → 追加 `.timeout(const Duration(seconds: 2))`（即 A4-b 原实现） | `a stalled first write never lets an older snapshot win` | `Expected: <300> / Actual: <200>`（独立复现复核结论） | `8a3dbe4cdba9…`（完整 `8a3dbe4cdba9660a6f4c15e911d41ae9ed93db5808afa55724eef452688db49e`） |
+| M7 | `header_control.dart` `reportDanmaku` 体内引用 `extra` | 编译失败（结构保证） | `error - Undefined name 'extra'` | `24da1d7e056f…`（完整 `24da1d7e056f26ec72c6f989aab0c874b439797c642407c463f0ef83f4e13ffc`） |
+
+还原后 `grep -rn "MUTATION" lib test` 无输出；文件与备份逐字节一致。
+
+| 命令 | 结果 | 与上一轮比较 |
+|---|---|---|
+| `flutter test --no-pub test/pages/video/danmaku_merge test/plugin/pl_player -r compact` | `+179: All tests passed!` | §35 为 +179（删 1 个超时用例、新增 1 个 FIFO 回归，净持平） |
+| `flutter test --no-pub test/pages test/utils test/plugin -r compact` | `+224 -2` | 与 §35 一致；`-2` 仍为 `deleted_account_test.dart` 两例既有失败 |
+| `flutter analyze --no-pub` | `38 issues found`，0 error / 0 warning | 无新增 |
+| `dart format --output=none --set-exit-if-changed`（6 个改动文件） | `Formatted 6 files (0 changed)` | 0 changed |
+| `openspec validate … --strict --no-interactive` | valid | 一致 |
+
+**本轮文件变更**：`session_store.dart`（回退超时）、`header_control.dart`（`reportDanmaku` 签名）、`view.dart`（调用点传 `mid`）、`session_store_test.dart`（+1 例、`_OneShotGateSink`）、删除 `session_store_timeout_test.dart`、本文件。
+
+**勾选建议：不变**。6.1 的“不得旧覆盖新”从“有超时缺陷”回到严格 FIFO 并有 M6 回归保护，仍是**建议勾选**；6.4 的**建议勾选**依据由“断言真实请求参数”修正为“端口断言（`submitDanmakuReport`）+ 签名消除重算（M7 编译期）”，结论不变但覆盖口径收窄；6.2/6.3 不受影响。
+
+---
+
+## §36 7.1 门禁与 7.3 自动化（2026-12-02）
+
+> 本节只追加。本轮只做 `tasks.md` 7.1 与 7.3 的**自动化**部分：未执行 7.2 真机，未把 7.3 写成真机通过。7.3 的全部数据均为**自动化构造，非真机**。`tasks.md` 复选框未改动。
+
+### 36.1 环境
+
+| 项 | 值 |
+|---|---|
+| Flutter | 3.47.9（stable，revision `c197ca5199`） |
+| Dart | 3.13.7 |
+| 工具链路径 | `D:/dev/flutter/bin`（不在 PATH，全部用绝对路径） |
+| 命令参数 | 全部 `--no-pub`；本轮未执行任何 pub 子命令 |
+| 平台 | Windows（开发机自动化）；Android/真机未运行 |
+
+### 36.2 7.1 门禁（实跑）
+
+**1) 全量测试**
+
+```text
+D:/dev/flutter/bin/flutter.bat test --no-pub -r compact
+00:16 +230 -2: Some tests failed.
+```
+
+失败用例（与 0.1 基线完全相同，均为既有失败，非本变更引入）：
+
+```text
+test/utils/accounts/deleted_account_test.dart:
+  late account changes cannot recreate a deleted account [E]
+  delete tombstone is active before asynchronous deletion completes [E]
+LateInitializationError: Field 'setting' has not been initialized.
+```
+
+**与基线的同口径比较**（口径修正，见下）：
+
+| 口径 | 命令 | 0.1 基线（§1.5） | 本轮 | 说明 |
+|---|---|---|---|---|
+| **同口径子集** | `test/pages test/utils` | 29 例（27 通过 / 2 失败） | **216 例（214 通过 / 2 失败）** | 唯一可直接与 0.1 对比的范围；新增 187 例全部来自本变更 |
+| 全量 | `flutter test`（含 `test/plugin`） | 0.1 **未跑**（`test/plugin` 当时无本变更用例） | **232 例（230 通过 / 2 失败）** | 7.1 要求的全仓执行范围；不能与 0.1 的 29 例直接相减 |
+| 失败数 | 两者 | 2 | **2** | 同一对 `deleted_account_test.dart`（`GStorage.setting` 未初始化），无新增失败 |
+
+> 口径说明：0.1 的基线命令只覆盖 `test/pages test/utils`（29 例），而 7.1 的全量命令包含 `test/plugin`，因此 **“27 → 230”不是同口径增量**。本表把两者分开列：可对比的是 29 → 216（失败数不变），全量 232 只用于记录本轮真实执行范围。此前若按 230 与 27 直接相减得出“新增 203 例”属于错误口径，已在此更正。
+
+**2) 静态分析**
+
+```text
+D:/dev/flutter/bin/flutter.bat analyze --no-pub
+38 issues found. (ran in 21.0s)
+```
+
+`error` 计数 0、`warning` 计数 0，与基线 **38 / 0 error / 0 warning** 持平。本轮新增的 1 条 `cascade_invocations`（`stress_7_3_test.dart`）已在提交前修掉（改为构造函数级联），未留新告警。
+
+**3) 格式（仅实际改动的 Dart 文件）**
+
+```text
+D:/dev/flutter/bin/dart.bat format --output=none --set-exit-if-changed \
+  lib/pages/video/danmaku_merge/controller.dart \
+  lib/pages/video/danmaku_merge/session_store.dart \
+  lib/pages/video/widgets/header_control.dart \
+  lib/plugin/pl_player/view/view.dart \
+  test/pages/video/danmaku_merge/session_restore_test.dart \
+  test/pages/video/danmaku_merge/session_store_test.dart \
+  test/pages/video/danmaku_merge/stress_7_3_test.dart \
+  test/plugin/pl_player/danmaku_report_test.dart
+Formatted 8 files (0 changed)   # exit 0
+```
+
+（全仓 `dart format lib test` 仍有 §1.4 记录的既存漂移 `lib/pages/video/introduction/pgc/controller.dart`，非本变更引入、本轮未触碰，按基线口径不纳入。）
+
+**4) 依赖与生成文件核对**
+
+```text
+git status --porcelain | grep -E "pubspec|\.pb\.dart|\.pbjson\.dart|\.pbserver\.dart|\.g\.dart|\.freezed\.dart"
+(no output)
+```
+
+- `pubspec.yaml` / `pubspec.lock` 未出现在改动列表中 → 无新增依赖。
+- `git diff --name-only` 与未跟踪文件均不含 `*.pb.dart` / `*.pbjson.dart` / `*.pbserver.dart` → 未修改生成的 protobuf。
+
+改动文件全清单（7 个已跟踪 + 3 个未跟踪）：
+
+| 文件 | 归属 | 是否本轮改动 |
+|---|---|---|
+| `lib/pages/video/danmaku_merge/controller.dart` | 6.2 恢复 / §35 | 否（§35 已完成） |
+| `lib/pages/video/danmaku_merge/session_store.dart` | 6.1 存储 / §35.11 | 否 |
+| `lib/pages/video/widgets/header_control.dart` | 6.3 / 6.4 交互 / §35.11 | 否 |
+| `lib/plugin/pl_player/view/view.dart` | 6.4 点击菜单 | 否 |
+| `test/pages/video/danmaku_merge/session_restore_test.dart` | 6.2 回归 | 否 |
+| `test/pages/video/danmaku_merge/session_store_test.dart` | 6.1 回归（含 §35.11 FIFO） | 否 |
+| `test/pages/video/danmaku_merge/stress_7_3_test.dart`（新） | 7.3 自动化 | **是** |
+| `test/plugin/pl_player/danmaku_report_test.dart`（新） | 6.4 举报参数 | 否 |
+| `openspec/changes/add-multi-source-danmaku/verification.md` | 证据 | **是（本节）** |
+| `openspec/changes/add-multi-source-danmaku/PROMPTS-7x.md`（未跟踪） | 会话开始前既存的规划草稿 | 否（非本变更产出） |
+
+未发现无关重构：上述生产代码差异全部对应 6.1～6.4 与 §35/§35.11 的已记录条目；本轮**只新增测试文件与本节文档**，未改任何生产代码。
+
+**5) OpenSpec 严格校验**
+
+```text
+openspec validate add-multi-source-danmaku --type change --strict --no-interactive
+Change 'add-multi-source-danmaku' is valid
+```
+
+### 36.3 7.3 压力与资源（自动化构造，非真机）
+
+新增 `test/pages/video/danmaku_merge/stress_7_3_test.dart`（6 例），全部使用构造数据与 mock loader，无真实网络请求：
+
+| # | 用例名 | 断言要点 | 结果 |
+|---|---|---|---|
+| 1 | `two ~5000-item sources keep segment concurrency at 3 and report progress` | 两个来源各 **5 段 × 1000 条 = 5000 条**；批量按来源顺序请求（`[201×5, 202×5]`）；`peak <= 3`；每个来源 `loadedSegments == totalSegments == 5`、`loadedCount == 5000`、`progress.loadedSegments/totalSegments` 与实际一致、`fraction == 1.0` | 通过 |
+| 2 | `a 12000-item single segment yields the event loop in-segment` | 单分段 12000 条：`Timer.periodic(Duration.zero)` 在 attach 期间至少触发 3 次（段内让出事件循环）；`externalDanmakuCount == 12000` | 通过 |
+| 3 | `20 consecutive seeks reuse buckets and never re-download a source` | 单段 5000 条来源就绪后连续 20 次 `getCurrentDanmaku(i*200)`：每次都命中外部来源 item；仓库 loader 调用数保持 **1**（无再次下载）；原生 loader 调用数在预热后不再增长 | 通过 |
+| 4 | `switching the target releases the old sources and host items` | 两个大来源就绪后 `switchTarget(999)`：`sources` 为空、两个 `snapshotOf` 均 null、旧宿主 `externalSourceIds` 为空；新目标宿主 `getCurrentDanmaku(0)` 为 null、`externalDanmakuCount('BV1srcA:201') == 0` | 通过 |
+| 5 | `cancelling an in-flight source keeps ready sources and never retries` | 201 就绪后取消（`removeSource`）仍在加载的 202：迟到响应按取消丢弃（`!outcome.success`、无快照）；等待 300ms 请求序列仍为 `[201, 202]`（无界重试为 0）；201 仍 `isReady` 且宿主仍有 1000 条 | 通过 |
+| 6 | `dispose clears controller, snapshots and host items` | `dispose()` 后 `isDisposed`、`sources` 空、两个快照 null、宿主 `externalSourceIds` 空 | 通过 |
+
+**同时引用既有自动化证据**（不重复实现，用例名可追溯）：
+
+| 7.3 关注点 | 既有用例（文件） |
+|---|---|
+| 长视频多分 P 只请求已选 CID（3 个分 P 只请求 103） | `repository_test.dart: unselected parts never start body requests` |
+| 单来源 8 段并发峰值 ≤3 | `repository_test.dart: eight-segment source requests 1..8 with peak at most 3` |
+| 批量来源顺序处理、峰值 ≤3 | `repository_test.dart: batch loads sources sequentially` |
+| 单段 12000 条段内让出（3.2 原始证据） | `pl_danmaku_controller_test.dart: a single 12000-element segment yields the event loop in-segment` |
+| 快速切目标 20 次不提交迟到结果 | `merge_controller_test.dart: 20 rapid target switches never commit stale results` |
+| PiP 视图重建不重复下载（代码层） | `merge_controller_test.dart: view detach/attach rebuilds buckets without reloading (PiP)` |
+
+**变异验证（证明并发断言有牙）**
+
+| # | 变异 | 期望失败 | 实测 | 还原 sha256 |
+|---|---|---|---|---|
+| M8 | `repository.dart` 构造参数 `maxConcurrentSegments = 3` → `5`，并同步把校验上界 `> 3` → `> 5` | 用例 1 | `Expected: a value less than or equal to <3> / Actual: <5>` | `3468502278a1370acd559d6a0c4f6137d5772833f9c6d8a0a690bd5e9e3a7cef`（还原后与变异前一致） |
+
+还原后 `repository.dart` 不在 `git status` 中（内容与 HEAD 一致），`grep -rn MUTATION lib test` 无输出。
+
+### 36.4 未验证项与限制
+
+| 项 | 说明 |
+|---|---|
+| **未测 RSS** | 用例 6 只断言 `controller`/`store`/宿主引用被清理（`sources` 空、快照 null、`externalSourceIds` 空），**没有测量内存占用**；“两个 5000 条来源释放后 RSS 回落”属真机/性能剖析项，未验证。 |
+| 构造数据 ≠ 真机 | 本轮所有压力数据由测试构造（`DanmakuElem` 生成 + mock loader），未使用真实长视频、真实 gRPC 响应；移动弹幕池与网页 XML 的差异、真实分段大小与抖动未覆盖。 |
+| 真实 `localCache` | `LocalCacheDanmakuSessionSink` 的真实 Hive 读写与 LRU 淘汰未自动化（延续 §30.9/§32.8-5）。 |
+| 真机 PiP / 全屏 / 退出重进 | 仅代码层用例（`view detach/attach…`）通过；Android `pipNoDanmaku` 卸载重附着、真机“退出→重进”恢复未运行。 |
+| 真实长视频多分 P 与连续 seek | 用例 3 是同一原生分段内的 20 次位置读取；真实播放器跨分段、跨 P 的 seek 与解码时序未验证。 |
+| 真实写入参数 | 举报/点赞仍只经注入端口断言，真实 HTTP 报文与登录态未测（7.2 只做参数核对，不做真实写操作）。 |
+| 平台 | 仅 Windows 自动化；Android/iOS 未运行，不得推断全平台通过。 |
+
+### 36.5 勾选建议
+
+| 任务 | 建议 | 依据 |
+|---|---|---|
+| 7.1 格式/分析/测试门禁 | **建议勾选** | 全量 `+230 -2`（仅基线 2 例既有失败）、`analyze 38 / 0 error / 0 warning`、格式 0 changed、无依赖与 protobuf 改动、OpenSpec valid，见 36.2 |
+| 7.3 压力与资源 | **不勾选：自动化部分完成，真机部分未验证** | 自动化部分：6 例（36.3）+ 6 组既有用例覆盖分段并发、段内让出、选择性请求、连续 seek、切目标释放、取消与引用清理，并有 M8 变异证据；真机部分（真实长视频、真实 `localCache`、PiP、RSS）未运行，见 36.4 |
+| 7.2 真机验收 | **不勾选** | 本轮未执行 |
+
+`tasks.md` 复选框本轮未改动；是否勾选 7.1 由用户/独立评审复核本节后决定。
+
+---
+
+## §37 7.2 真机结果（进行中：环境已就绪，验收项未执行）
+
+> 本节为**未完成**记录，仅追加。7.2 的 14 个验收项**没有任何一项被标记为通过**；本节不得作为 7.4 签字依据。
+
+### 37.1 设备与环境（2026-12-02 实测）
+
+| 项 | 值 |
+|---|---|
+| 设备 | `M2012K11AC`（小米，Android **13** / API 33，arm64） |
+| 连接方式 | **adb 无线调试**：`adb-db4fd352-mRJGBI._adb-tls-connect._tcp`，`flutter devices` 可见 |
+| 屏幕 | 1080×2400，已解锁（截图验证可用：`adb exec-out screencap -p`） |
+| 网络 | 设备侧 VPN 已开启（状态栏可见）；构建机侧经代理 `192.168.101.28:7890` 访问 Google/Gradle 仓库 |
+| Flutter / Dart | 3.47.9 / 3.13.7（`D:/dev/flutter/bin`，`--no-pub`） |
+| 主用平台口径 | Android 主 + Windows 辅；**本轮 Windows 结果不得替代 Android 结论** |
+
+### 37.2 环境准备（本轮实际完成的部分）
+
+| 项 | 变更前（D0） | 本轮结果 |
+|---|---|---|
+| Android SDK Platform | 仅 `android-35` | 新增 **`platforms/android-37.0`**（`compileSdk = 37`） |
+| Android Build-Tools | 仅 `35.0.0` | 新增 **`37.0.0`** |
+| NDK | 未安装 | **`28.2.13676358`**（`flutter.ndkVersion`，由 Gradle 自动安装） |
+| 代理 | `maven.google.com` 超时 | 用户级 `~/.gradle/gradle.properties` 增加 `systemProp.{http,https}.proxyHost/Port=192.168.101.28:7890`（**未改仓库内任何 gradle 配置**）；`sdkmanager` 用 `SDKMANAGER_OPTS` 走同一代理成功拉取 |
+| 设备 | 曾无可用 Android 设备 | adb 无线调试已连通，`flutter devices` 列出真机 |
+
+命令（节选）：
+
+```text
+sdkmanager "platforms;android-37.0" "build-tools;37.0.0"    # 通过代理安装成功
+adb devices  ->  adb-db4fd352-mRJGBI._adb-tls-connect._tcp	device
+flutter devices -> M2012K11AC (wireless) (mobile) • android-arm64 • Android 13 (API 33)
+```
+
+### 37.3 Release 构建状态
+
+```text
+D:/dev/flutter/bin/flutter.bat build apk --release --no-pub --target-platform android-arm64
+```
+
+- 首轮（仅用 `GRADLE_OPTS` 传代理）**失败**：`plugins.gradle.org` 报 `Remote host terminated the handshake` —— Gradle 守护进程未吃到 `-D` 代理参数；
+- 改为用户级 `systemProp.*` 后重跑：SDK 组件自动补齐、Gradle 进入插件配置阶段（`audio_service/audio_session` 的 compileSdk 覆盖提示属既有插件行为，非本变更引入）；
+- **本次会话结束时构建仍在进行，未产出 APK**。因此 7.2 无法开始，14 项保持未执行。
+
+> 说明：`android-37.0` 目录名对应 `compileSdk = 37`；若明天构建报 `platform android-37 not found`，应安装 `platforms;android-37`（该包当前仓库只提供 37.0/37.1/37.2 三个 minor 版本）并在此记录。
+
+### 37.4 14 项验收结果
+
+| # | 验收项 | 结果 |
+|---|---|---|
+| 1 | 原生回归 | **未执行** |
+| 2 | 单 P 合流 | **未执行** |
+| 3 | 多来源管理 | **未执行** |
+| 4 | 多分 P 来源 | **未执行** |
+| 5 | 同目标去重 | **未执行** |
+| 6 | 空来源 | **未执行** |
+| 7 | 错误隔离 | **未执行** |
+| 8 | 快速切换（20 次 CID） | **未执行** |
+| 9 | 显示切换（开关/全屏/PiP） | **未执行** |
+| 10 | 会话隔离（同 BV 两 CID） | **未执行** |
+| 11 | 会话恢复（退出重进/切 P） | **未执行** |
+| 12 | 大来源（5000×2、>10000 单段、长视频连续 seek） | **未执行** |
+| 13 | 取消与断网 | **未执行** |
+| 14 | 交互参数（mock/日志） | **未执行** |
+
+阻塞原因：release APK 尚未构建完成（见 37.3），设备上也没有可安装的包；14 项均需在真机上人工操作，无法用自动化/Windows 结果替代。
+
+### 37.5 结论与恢复步骤
+
+**结论：7.2 未通过、未执行；7.4 不得给出“完成”签字。** 本轮完成的是环境前置（SDK 37 / Build-Tools 37 / NDK / 代理 / adb 无线调试）与构建链路打通，属 D0 的解除条件，不等于验收。
+
+明天恢复顺序：
+
+1. `D:/dev/flutter/bin/flutter.bat build apk --release --no-pub --target-platform android-arm64`（依赖、NDK、SDK 已缓存，应显著快于首次）；
+2. `adb install -r build/app/outputs/flutter-apk/app-release.apk`，记录构建 commit 与包名；
+3. 按 D1 的 14 项逐条执行并截图存档，结果回填本表（每项写“通过 / 失败 / 阻塞原因”）；
+4. 记录 UGC 与 PGC 目标各一组素材（BV/CID 与分 P），以及移动弹幕池与网页 XML 的差异观察；
+5. 全部完成后更新 §37，再由独立评审按 §C 执行 7.4 终审。
+
+#### 37.3.1 构建最终结果（23:15 补记）
+
+上一条“构建仍在进行”的现场记录已不成立，补记实际结局：**两次构建均失败，未产出 APK**。
+
+| 尝试 | 结束时间 | 失败点 | 原因 |
+|---|---|---|---|
+| 1（`GRADLE_OPTS` 传代理） | 22:55 | `plugins.gradle.org` / `kotlin-klib-commonizer-api:2.3.20` | `Remote host terminated the handshake` —— 守护进程未使用 `-D` 代理参数 |
+| 2（用户级 `systemProp.*` 代理） | 23:04 | `battery_plus` buildscript 的 `com.android.tools:dvlib:31.12.1` | 先 `dl.google.com` **Read timed out**，重试时 **`Connect to 192.168.101.28:7890 failed: Connection timed out`** |
+
+23:15 复测代理：`curl -x http://192.168.101.28:7890 https://dl.google.com/...` → `Connection timed out after 12001 ms`（代理机已不可达），因此**无法在今晚完成构建**；与代码、Gradle 配置和 SDK 组件无关，属网络侧阻塞。
+
+已缓存的成果（明天直接受益）：`platforms/android-37.0`、`build-tools/37.0.0`、`ndk/28.2.13676358`、Gradle 9.5 发行包与已下载的部分依赖；用户级 `~/.gradle/gradle.properties` 代理配置保留可用。
+
+明天恢复（代理可用后）：
+
+```text
+D:/dev/flutter/bin/flutter.bat build apk --release --no-pub --target-platform android-arm64
+adb install -r build/app/outputs/flutter-apk/app-release.apk
+```
+
+若再次出现 `dvlib` 解析超时，属 `dl.google.com` 线路问题，可先手工预取该构件或换镜像/代理节点后再构建；不得因此改动仓库内 gradle 配置。

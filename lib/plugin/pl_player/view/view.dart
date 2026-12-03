@@ -2301,7 +2301,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
                     HeaderControl.deleteDanmaku(target.id, target.cid),
                 onReport: (target) => HeaderControl.reportDanmaku(
                   context,
-                  extra: extra,
+                  mid: extra.mid,
+                  target: target,
                   ctr: plPlayerController,
                 ),
                 onSeek: () => plPlayerController.seekTo(

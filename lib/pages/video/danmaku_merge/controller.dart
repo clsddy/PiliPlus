@@ -74,6 +74,24 @@ class DanmakuMergeController {
   /// 已自动恢复过的目标代次：每个 generation 最多一轮，失败不建定时重试。
   final Set<int> _restoredGenerations = <int>{};
 
+  /// 恢复 epoch：清空、切目标和销毁都递增，进行中的恢复循环随即停手。
+  ///
+  /// generation 只覆盖“目标变了”，而清空来源属于同一目标内的显式管理操作，
+  /// 必须有自己的终止信号，否则 `addSource` 返回后循环会继续恢复剩余来源。
+  int _restoreEpoch = 0;
+
+  /// 本轮恢复尚未开始处理的已保存来源。
+  ///
+  /// 恢复是逐条 `addSource` 的，而每次成功都会用当前 `sources` 落盘；
+  /// 只写当前列表会把尚未恢复的配置截断，因此持久化时要把这份剩余项合并回去。
+  List<DanmakuSource>? _restorePending;
+
+  /// 来源修订号的单调序列。
+  ///
+  /// 不能按来源自增：清空或移除后重新添加会从 1 重新计数，与仍在途的旧任务撞号，
+  /// 旧结果就会被误判为“当前”并覆盖新来源。
+  int _revisionSeq = 0;
+
   /// 最近一轮自动恢复任务，便于测试等待其结束（生产不依赖）。
   Future<void>? _restoreFuture;
 
@@ -132,6 +150,9 @@ class DanmakuMergeController {
   void switchTarget(DanmakuTarget target) {
     if (_disposed) return;
     _generation++;
+    // 旧目标的恢复必须立刻停手，剩余项也不能混进新目标的会话。
+    _restoreEpoch++;
+    _restorePending = null;
     _target = target;
     _targetToken.cancel();
     _targetToken = CancelToken();
@@ -195,7 +216,7 @@ class DanmakuMergeController {
 
     final generation = _generation;
     final targetCid = _target.cid;
-    final revision = (_revisions[sourceId] ?? 0) + 1;
+    final revision = ++_revisionSeq;
     _revisions[sourceId] = revision;
 
     final existing = sourceById(sourceId);
@@ -314,6 +335,9 @@ class DanmakuMergeController {
     if (_disposed) return;
     final source = sourceById(sourceId);
     if (source == null) return;
+    // 该 CID 仍可能排在本轮恢复的剩余项里（用户手动加回来又移除）：
+    // 不清理的话，恢复循环会把它重新请求并复活（§34.3）。
+    _restorePending?.removeWhere((saved) => saved.cid == source.cid);
     _sourceTokens.remove(sourceId)?.cancel();
     _revisions.remove(sourceId);
     _store.remove(sourceId);
@@ -324,6 +348,10 @@ class DanmakuMergeController {
 
   void clearSources() {
     if (_disposed) return;
+    // 清空是显式管理操作，必须终止进行中的恢复：
+    // 否则当前 addSource 返回后，循环会把剩余已保存来源重新加回来。
+    _restoreEpoch++;
+    _restorePending = null;
     for (final id in sources.map((source) => source.sourceId).toList()) {
       _sourceTokens.remove(id)?.cancel();
       _revisions.remove(id);
@@ -342,6 +370,8 @@ class DanmakuMergeController {
     if (_disposed) return;
     _disposed = true;
     _generation++;
+    _restoreEpoch++;
+    _restorePending = null;
     _targetToken.cancel();
     for (final token in _sourceTokens.values) {
       token.cancel();
@@ -366,23 +396,65 @@ class DanmakuMergeController {
     final generation = _generation;
     if (_restoredGenerations.contains(generation)) return;
     _restoredGenerations.add(generation);
-    _restoreFuture = _restore(generation);
+    _restoreFuture = _restore(generation, _restoreEpoch);
   }
 
-  Future<void> _restore(int generation) async {
+  Future<void> _restore(int generation, int epoch) async {
     final target = _target;
-    final session = sessionStore.read(target);
+    // 先排在应用级写入队列之后：来源成功/偏移修改是 fire-and-forget，
+    // “改完就退出、立刻重进”必须读到刚落盘的最新配置而不是旧快照。
+    final session = await sessionStore.readLatest(target);
     if (session == null || session.sources.isEmpty) return;
-    for (final saved in session.sources) {
-      // 恢复中切目标：后续来源不再启动，已启动的被 generation 门禁拦下。
-      if (_disposed || _generation != generation || _target.cid != target.cid) {
-        return;
+    if (!_isRestoreCurrent(generation, epoch, target)) return;
+
+    final pending = <DanmakuSource>[
+      for (final saved in session.sources)
+        if (saved.hasValidIdentity) saved,
+    ];
+    _restorePending = pending;
+    try {
+      // 逐条推进：每条返回后都要重新确认本轮仍然有效，清空来源即可让循环停手。
+      while (pending.isNotEmpty) {
+        if (!_isRestoreCurrent(generation, epoch, target)) return;
+        final saved = pending.removeAt(0);
+        // 用户已手动添加/刷新过该来源时以当前来源为准。
+        if (sourceById(saved.sourceId) != null) continue;
+        try {
+          await addSource(_partFromSaved(saved), offsetMs: saved.offsetMs);
+        } catch (error) {
+          // 单来源的意外异常（例如宿主装配失败）按失败隔离：
+          // 继续下一条，且 restoreFuture 不携带未捕获的异步错误（§33.8）。
+          _markRestoreFailed(saved.sourceId, error);
+        }
       }
-      if (!saved.hasValidIdentity) continue;
-      // 用户已手动添加/刷新过该来源时以当前来源为准。
-      if (sourceById(saved.sourceId) != null) continue;
-      await addSource(_partFromSaved(saved), offsetMs: saved.offsetMs);
+    } finally {
+      // 只清理自己那一轮：切目标后新一轮可能已经接管了 `_restorePending`。
+      if (identical(_restorePending, pending)) _restorePending = null;
     }
+  }
+
+  /// 恢复是否仍然有效：目标代次、恢复 epoch 与目标 CID 三者都要匹配。
+  bool _isRestoreCurrent(int generation, int epoch, DanmakuTarget target) =>
+      !_disposed &&
+      _generation == generation &&
+      _restoreEpoch == epoch &&
+      _target.cid == target.cid;
+
+  /// 把单条恢复的意外异常落成该来源的失败状态（配置保留，可手动重试）。
+  void _markRestoreFailed(String sourceId, Object error) {
+    if (_disposed) return;
+    final source = sourceById(sourceId);
+    // 该来源已被移除或从未提交：没有可标记的对象，直接跳过。
+    if (source == null) return;
+    _upsertSource(
+      source.copyWith(
+        progress: source.progress.copyWith(
+          status: DanmakuSourceStatus.failed,
+          error: '来源恢复异常：$error',
+        ),
+      ),
+    );
+    _persistSession();
   }
 
   /// 已保存的元数据 → 加载入口；时长来自保存时的分 P，不重新取详情。
@@ -410,9 +482,25 @@ class DanmakuMergeController {
       targetCid: target.cid,
       targetBvid: target.bvid,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
-      sources: List<DanmakuSource>.unmodifiable(sources),
+      sources: List<DanmakuSource>.unmodifiable(_sessionSources()),
     );
     unawaited(_saveSession(session));
+  }
+
+  /// 当前来源 + 本轮尚未开始恢复的已保存来源。
+  ///
+  /// 恢复期间 `sources` 只是“已恢复的前缀”，直接用它会截断其余配置；
+  /// 但也不能一律保留，用户清空或移除的来源必须真的消失，因此只并入剩余项，
+  /// 并按 CID 去重（同一来源可能已被手动添加）。
+  List<DanmakuSource> _sessionSources() {
+    final merged = <DanmakuSource>[...sources];
+    final pending = _restorePending;
+    if (pending == null || pending.isEmpty) return merged;
+    final cids = merged.map((source) => source.cid).toSet();
+    for (final saved in pending) {
+      if (cids.add(saved.cid)) merged.add(saved);
+    }
+    return merged;
   }
 
   Future<void> _saveSession(DanmakuTargetSession session) async {
