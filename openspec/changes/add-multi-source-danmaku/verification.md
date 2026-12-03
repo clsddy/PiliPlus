@@ -3484,3 +3484,47 @@ adb install -r build/app/outputs/flutter-apk/app-release.apk
 ```
 
 若再次出现 `dvlib` 解析超时，属 `dl.google.com` 线路问题，可先手工预取该构件或换镜像/代理节点后再构建；不得因此改动仓库内 gradle 配置。
+
+#### 37.6 测试版发布（供他人协助验收，替代不了 §37.4）
+
+为便于多人并行做 7.2，本轮把当前工作区打包成可安装的测试版并发布。**这不改变 37.4 的结论**：14 项仍未由本人/评审在真机上逐条确认。
+
+| 项 | 值 |
+|---|---|
+| 仓库 | 上游 `bggRGjQaUbCoE/PiliPlus`（**只读，已禁用推送**）；fork `clsddy/PiliPlus` |
+| 分支 | `feature/multi-source-danmaku`（基于 `b91341b3f` + 本轮提交 `37d3363dd`） |
+| 发布 | fork 上的 **Pre-release** `msdm-test-1` |
+| 资产 | `app-release.apk`，39,303,029 字节（37.5 MB） |
+| SHA-256 | `8244a620d6fddaa2754164cb78e6278ff2aca86243dee655ea436f2eaa066233` |
+| 包名 / ABI | `com.example.piliplus` / 仅 `android-arm64` |
+| 签名 | **Android Debug 证书**（`CN=Android Debug`，SHA-256 `c1a0a322df26…`）——安装前须先卸载官方版或其他签名版本 |
+
+下载：
+
+```text
+直连（需能访问 GitHub）：
+https://github.com/clsddy/PiliPlus/releases/download/msdm-test-1/app-release.apk
+国内代理（实测 206 部分内容可下载）：
+https://gh-proxy.com/https://github.com/clsddy/PiliPlus/releases/download/msdm-test-1/app-release.apk
+```
+
+发布说明（Release notes）内已附「不需要重复测的自动化结论」与「请重点帮忙验证的 14 项」，与本文件 37.4 的编号一致；测试者反馈回来后按项回填 37.4，并标注反馈来源与设备，不把他人的口头结论直接记为通过。
+
+构建命令与环境（复现用）：
+
+```text
+ANDROID_HOME=C:/Users/Administrator/AppData/Local/Android/Sdk \
+  D:/dev/flutter/bin/flutter.bat build apk --release --no-pub --target-platform android-arm64
+# 依赖/NDK/SDK 均已就绪后约 3 分钟出包
+```
+
+本轮为打通构建所做的**机器级**处置（均不在仓库内，不影响代码评审）：
+
+| 处置 | 原因 |
+|---|---|
+| 安装 `platforms;android-37.0`、`build-tools;37.0.0`、`ndk;28.2.13676358` | 项目 `compileSdk = 37`，原机只有 35 |
+| 为 `platforms/android-37` 建目录联接 → `android-37.0` | AGP 按 `android-37` 哈希查找，SDK 已改为 37.0/37.1/37.2 的 minor 版本目录名 |
+| `git config --global core.longpaths true` 并恢复 pub-cache 中 `flutter_inappwebview`（33 个文件）与 `flutter_chat_packages`（1 个文件） | 缓存 checkout 因 Windows MAX_PATH 被截断，导致 `flutter_inappwebview_android` javac 报 100 个「找不到符号」 |
+| 用户级 `~/.gradle/gradle.properties` 追加 `kotlin.incremental=false`（代理项已移除） | 插件源码在 C:、工程在 D: 触发 Kotlin 增量缓存跨根错误 |
+
+> 上述缓存修复改变了 pub-cache 内容（恢复为依赖声明的 commit），未改 `pubspec.lock`；仓库内 `git status` 除本文件与测试外无其他改动。
