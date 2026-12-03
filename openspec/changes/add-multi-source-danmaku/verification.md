@@ -3528,3 +3528,44 @@ ANDROID_HOME=C:/Users/Administrator/AppData/Local/Android/Sdk \
 | 用户级 `~/.gradle/gradle.properties` 追加 `kotlin.incremental=false`（代理项已移除） | 插件源码在 C:、工程在 D: 触发 Kotlin 增量缓存跨根错误 |
 
 > 上述缓存修复改变了 pub-cache 内容（恢复为依赖声明的 commit），未改 `pubspec.lock`；仓库内 `git status` 除本文件与测试外无其他改动。
+
+#### 37.6.1 改用独立包名的测试版（msdm-test-2）
+
+收到「测试版是否换包名以免影响正式版」的意见后核对代码：项目**自带** `dev` 变体，不需要改任何源码——
+
+```kotlin
+// android/app/build.gradle.kts（既有代码，本次未修改）
+release {
+    if (project.hasProperty("dev")) {
+        applicationIdSuffix = ".dev"
+        resValue(type = "string", name = "app_name", value = "PiliPlus dev")
+    }
+}
+```
+
+因此重新出包，用 Gradle 项目属性激活该变体：
+
+```text
+GRADLE_OPTS="-Dorg.gradle.project.dev=true" \
+  flutter build apk --release --no-pub --target-platform android-arm64
+```
+
+| 项 | 测试版 1（msdm-test-1） | 测试版 2（msdm-test-2，**推荐**） |
+|---|---|---|
+| 包名 | `com.example.piliplus` | **`com.example.piliplus.dev`** |
+| 应用名 | PiliPlus | **PiliPlus dev** |
+| 与正式版 | 同包名，需卸载正式版才能装 | **可共存**（独立沙盒，卸载测试版不影响正式版数据） |
+| SHA-256 | `8244a620d6fd…` | **`cb5b52e69666f64417dc1c17267848a094d138cd76bc012c44c7b1a2ae2caf8d`** |
+| 大小 | 39,303,029 B | 39,303,029 B |
+| 校验方式 | `aapt2 dump badging` 显示 `package: name='com.example.piliplus'` | 显示 `package: name='com.example.piliplus.dev'`、`application-label:'PiliPlus dev'` |
+
+下载：
+
+```text
+https://github.com/clsddy/PiliPlus/releases/download/msdm-test-2/PiliPlus-dev-msdm-test2.apk
+https://gh-proxy.com/https://github.com/clsddy/PiliPlus/releases/download/msdm-test-2/PiliPlus-dev-msdm-test2.apk
+```
+
+`msdm-test-1` 的说明已加「已被 test-2 取代」提示（历史保留，未删资产）。
+
+**未完成项**：本机 `adb install` 返回 `INSTALL_FAILED_USER_RESTRICTED`（MIUI 需在手机上手动确认「继续安装/允许来自此来源」），因此「装到真机并确认与正式版共存」这一步**尚未完成**，需设备持有人点一次确认；装好后应能在桌面同时看到「PiliPlus」和「PiliPlus dev」两个图标。这属于 37.4 第 0 步的安装前置，不改变 14 项仍未验收的结论。
