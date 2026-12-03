@@ -98,14 +98,17 @@ MIUI 会返回 `INSTALL_FAILED_USER_RESTRICTED`，属系统限制，需设备端
 
 ## 6. Git 与远端（重要）
 
-| 远端 | 用途 | 推送 |
+| 远端 | 地址 | 用途与推送 |
 |---|---|---|
-| `origin` → `gh-proxy.com/https://github.com/bggRGjQaUbCoE/PiliPlus.git` | 上游，**只读** | pushurl 已设为 `no-push-to-upstream`，**任何推送都会失败** |
-| `fork` → `gh-proxy.com/https://github.com/clsddy/PiliPlus.git` | 个人 fork | **只推这里**，`remote.pushDefault=fork` |
+| `origin` | `gh-proxy.com/https://github.com/clsddy/PiliPlus.git` | 个人 fork（经代理），**日常只推这里**：`git push origin <branch>` |
+| `github` | `https://github.com/clsddy/PiliPlus.git` | 同一个 fork 的直连地址；本机直连 github.com 常超时，一般不用 |
+| `upstream` | `gh-proxy.com/https://github.com/bggRGjQaUbCoE/PiliPlus.git` | 上游，**只读**；pushurl 已设为 `no-push-to-upstream`，任何推送都会失败 |
+
+> 远端命名以 `git remote -v` 的实时输出为准（历史上曾用过 `fork` 这个别名，现已不存在）。
 
 - 本机直连 `github.com` 会超时，git 操作统一走 `gh-proxy.com` 前缀（`gh api` 走 `api.github.com` 正常）。
 - `gh` 已登录 `clsddy`（scope 含 `repo`），`gh auth setup-git` 已配置凭据 helper。
-- 分支约定：功能开发在 `feature/*` 分支，提交后 `git push fork <branch>`；**严禁**推上游或开 PR 到上游（除非用户明确要求）。
+- 分支约定：功能开发在 `feature/*` 分支，提交后 `git push origin <branch>`；**严禁**推上游或开 PR 到上游（除非用户明确要求）。
 - 提交信息用英文动宾短语，正文可中文；一个提交聚焦一件事。
 
 ## 7. OpenSpec 流程
